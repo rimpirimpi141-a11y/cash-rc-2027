@@ -1,6 +1,6 @@
 // Centralized Telegram custom emoji IDs for CASH RC 2027.
-// All bot messages strictly use HTML parse_mode with <tg-emoji emoji-id="ID">.</tg-emoji>
-// Zero static Unicode emojis are emitted in bot message copy.
+// Every <tg-emoji emoji-id="ID">...</tg-emoji> uses a valid single Unicode emoji fallback
+// (non-emoji text like "." triggers Telegram 400 ENTITY_TEXT_INVALID).
 
 export const EMOJI_IDS = {
   banner: ['6104686563994638134', '6105094813521025036', '6105114939737773682'] as const,
@@ -28,18 +28,70 @@ export const EMOJI_IDS = {
   megaphone: '5039600026809009149',
 } as const;
 
+const EMOJI_FALLBACKS: Record<string, string> = {
+  '6104686563994638134': '🎉',
+  '6105094813521025036': '✨',
+  '6105114939737773682': '🔥',
+  [EMOJI_IDS.verifiedBadge]: '✅',
+  [EMOJI_IDS.verifiedGreen]: '✅',
+  [EMOJI_IDS.errorCross]: '❌',
+  [EMOJI_IDS.warningTriangle]: '⚠️',
+  [EMOJI_IDS.alertDouble]: '🚨',
+  [EMOJI_IDS.balance]: '💰',
+  [EMOJI_IDS.cashAlt]: '💸',
+  [EMOJI_IDS.bell]: '🔔',
+  [EMOJI_IDS.tap]: '👉',
+  [EMOJI_IDS.telegram]: '📣',
+  [EMOJI_IDS.playStorePrimary]: '🎮',
+  [EMOJI_IDS.playStoreAlt]: '💳',
+  [EMOJI_IDS.gift]: '🎁',
+  [EMOJI_IDS.arrow]: '➡️',
+  [EMOJI_IDS.referChain]: '🔗',
+  [EMOJI_IDS.referLinkBadge]: '👥',
+  [EMOJI_IDS.shareArrow]: '📤',
+  [EMOJI_IDS.hundred]: '💯',
+  [EMOJI_IDS.bolt]: '⚡',
+  [EMOJI_IDS.newBadge]: '🆕',
+  [EMOJI_IDS.fire]: '🔥',
+  [EMOJI_IDS.megaphone]: '📢',
+};
+
 export function tgEmoji(id: string): string {
-  return `<tg-emoji emoji-id="${id}">.</tg-emoji>`;
+  const fallback = EMOJI_FALLBACKS[id] || '✨';
+  return `<tg-emoji emoji-id="${id}">${fallback}</tg-emoji>`;
 }
 
 export function tgBanner(): string {
   return EMOJI_IDS.banner.map((id) => tgEmoji(id)).join('');
 }
 
-export function escapeHtml(input: string): string {
-  return input
+export function escapeHtml(input: unknown): string {
+  return String(input ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+export function isTelegramEntityError(description: string): boolean {
+  return /ENTITY_TEXT_INVALID|CUSTOM_EMOJI_INVALID|DOCUMENT_INVALID|can't parse entities|parse entities/i.test(
+    description,
+  );
+}
+
+/**
+ * Strips Telegram HTML tags and <tg-emoji> wrappers (keeping valid emoji fallbacks)
+ * so messages deliver cleanly as plain text if Telegram rejects HTML entities.
+ */
+export function stripTelegramHtml(html: string): string {
+  return html
+    .replace(/<tg-emoji\b[^>]*>([\s\S]*?)<\/tg-emoji>/gi, '$1')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/?[^>]+>/g, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&')
+    .trim();
 }

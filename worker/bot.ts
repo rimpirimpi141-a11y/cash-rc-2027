@@ -16,7 +16,7 @@ import {
   upsertUserProfile,
   verifyUserForceChannels,
 } from './db';
-import { EMOJI_IDS, escapeHtml, tgBanner, tgEmoji } from './emojis';
+import { EMOJI_IDS, escapeHtml, isTelegramEntityError, stripTelegramHtml, tgBanner, tgEmoji } from './emojis';
 import { getMiniAppUrl, isAdminId, type Env, type ForceChannelRow, type ForceChannelStage } from './types';
 
 function userMainReplyKeyboard(env: Env, tgId: number): Keyboard {
@@ -101,6 +101,27 @@ function buildAdminKeyboard(deviceVerifyEnabled: boolean): InlineKeyboard {
 
 export function createBot(env: Env): Bot {
   const bot = new Bot(env.BOT_TOKEN);
+
+  // Automatic plain-text fallback if Telegram rejects any HTML / custom-emoji entity
+  bot.api.config.use(async (prev, method, payload, signal) => {
+    const res = await prev(method, payload, signal);
+    if (
+      !res.ok &&
+      res.error_code === 400 &&
+      (method === 'sendMessage' || method === 'editMessageText') &&
+      typeof res.description === 'string' &&
+      isTelegramEntityError(res.description)
+    ) {
+      console.warn(`[bot] ${method} entity error (${res.description}); retrying as plain text.`);
+      const plainPayload = { ...(payload as Record<string, unknown>) };
+      delete plainPayload.parse_mode;
+      if (typeof plainPayload.text === 'string') {
+        plainPayload.text = stripTelegramHtml(plainPayload.text);
+      }
+      return prev(method, plainPayload as typeof payload, signal);
+    }
+    return res;
+  });
 
   // Track real-time channel joins and strict 30-hour referral leave penalties
   bot.on('chat_member', async (ctx) => {

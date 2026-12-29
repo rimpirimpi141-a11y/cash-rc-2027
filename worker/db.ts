@@ -1,5 +1,5 @@
 import { maskRcCode, signTestInitData, verifyTelegramInitData } from './crypto';
-import { EMOJI_IDS, escapeHtml, tgBanner, tgEmoji } from './emojis';
+import { EMOJI_IDS, escapeHtml, isTelegramEntityError, stripTelegramHtml, tgBanner, tgEmoji } from './emojis';
 import {
   getAllowedOrigins,
   getMiniAppUrl,
@@ -134,7 +134,7 @@ export async function sendLogChannelEvent(
     const settings = await getSettings(env.DB);
     if (!settings.logs_channel_id) return { sent: false, error: 'logs_channel_id unset' };
 
-    const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
+    let res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -146,6 +146,19 @@ export async function sendLogChannelEvent(
     });
     if (!res.ok) {
       const errText = await res.text();
+      if (res.status === 400 && isTelegramEntityError(errText)) {
+        res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: settings.logs_channel_id,
+            text: stripTelegramHtml(htmlBody),
+            disable_web_page_preview: true,
+          }),
+        });
+        if (res.ok) return { sent: true };
+        return { sent: false, error: await res.text() };
+      }
       return { sent: false, error: errText };
     }
     return { sent: true };
@@ -396,7 +409,7 @@ export async function executeAtomicWithdrawal(
         `${tgEmoji(EMOJI_IDS.playStorePrimary)} <b>WITHDRAWAL APPROVED</b>\n` +
           `${tgEmoji(EMOJI_IDS.verifiedGreen)} User: <code>${tgId}</code>\n` +
           `${tgEmoji(EMOJI_IDS.balance)} Payout: <b>INR ${gross}</b> ${tgEmoji(EMOJI_IDS.arrow)} <b>INR ${net}</b>\n` +
-          `${tgEmoji(EMOJI_IDS.gift)} Code: <code>${maskedCode}</code>`,
+          `${tgEmoji(EMOJI_IDS.gift)} Code: <code>${escapeHtml(maskedCode)}</code>`,
       );
 
       const withdrawal = await env.DB
@@ -811,7 +824,7 @@ export async function processBroadcastQueueTick(env: Env): Promise<{ processed: 
 
   for (const r of recipients) {
     cursor = r.tg_id;
-    const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
+    let res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -821,6 +834,21 @@ export async function processBroadcastQueueTick(env: Env): Promise<{ processed: 
         disable_web_page_preview: true,
       }),
     });
+
+    if (!res.ok && res.status === 400) {
+      const errBody = await res.text().catch(() => '');
+      if (isTelegramEntityError(errBody)) {
+        res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: r.tg_id,
+            text: stripTelegramHtml(job.payload_html),
+            disable_web_page_preview: true,
+          }),
+        });
+      }
+    }
 
     if (res.ok) {
       sent++;
