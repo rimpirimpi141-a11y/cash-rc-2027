@@ -7,6 +7,29 @@ import { getMiniAppUrl, type Env, type ForceChannelRow } from './types';
 
 const app = new Hono<{ Bindings: Env }>();
 
+function buildWebhookHandler(env: Env) {
+  const bot = createBot(env);
+  bot.catch((err) => {
+    const message = err.error instanceof Error ? err.error.message : String(err.error);
+    console.error(`[bot] Unhandled update error (update_id=${err.ctx.update.update_id}):`, message);
+  });
+  return webhookCallback(bot, 'hono', {
+    onTimeout: 'return',
+    timeoutMilliseconds: 25000,
+  });
+}
+
+let cachedBotToken = '';
+let cachedWebhookHandler: ReturnType<typeof buildWebhookHandler> | null = null;
+
+function getCachedWebhookHandler(env: Env): ReturnType<typeof buildWebhookHandler> {
+  if (!cachedWebhookHandler || cachedBotToken !== env.BOT_TOKEN) {
+    cachedWebhookHandler = buildWebhookHandler(env);
+    cachedBotToken = env.BOT_TOKEN;
+  }
+  return cachedWebhookHandler;
+}
+
 function checkRequiredBindings(env: Env): { ok: true } | { ok: false; missing: string[] } {
   const missing: string[] = [];
   if (!env.BOT_TOKEN || !env.BOT_TOKEN.trim()) missing.push('BOT_TOKEN');
@@ -74,14 +97,12 @@ app.post('/webhook', async (c) => {
   }
 
   try {
-    const bot = createBot(c.env);
-    const handler = webhookCallback(bot, 'hono');
+    const handler = getCachedWebhookHandler(c.env);
     return await handler(c);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error('[webhook] Update handling error:', message);
-    // Return 200 to prevent Telegram retry storms on transient handler errors while logging clearly
-    return c.json({ ok: false, error: 'Webhook handler logged a transient error' }, 200);
+    return c.json({ ok: false, error: message }, 200);
   }
 });
 
