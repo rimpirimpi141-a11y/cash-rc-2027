@@ -1,0 +1,6 @@
+{
+  "name": "CASH RC 2027",
+  "description": "New Year 2027 Telegram Bot and Mini App rewards platform powered by Cloudflare Workers, grammY, Hono, and shared Cloudflare D1 database.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

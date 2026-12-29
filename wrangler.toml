@@ -1,0 +1,32 @@
+name = "cash-rc-2027"
+main = "worker/index.ts"
+compatibility_date = "2025-02-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Shared Cloudflare D1 Database (Bot + Mini App REST API)
+# Auto-attaches when deploying this repository from the Cloudflare Workers Dashboard.
+[[d1_databases]]
+binding = "DB"
+database_name = "cash_rc_2027_db"
+database_id = "0fdf9dfb-c29d-4ade-9796-b0d896d3682a"
+migrations_dir = "migrations"
+
+# Serve the built Telegram Mini App frontend from Vite dist/
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+# Non-secret runtime variables.
+# Configure BOT_TOKEN and WEBHOOK_SECRET in Cloudflare Dashboard -> Settings -> Variables and Secrets.
+[vars]
+ADMIN_IDS = "8838351233"
+BOT_USERNAME = "CashRC2027Bot"
+MINI_APP_URL = "https://cashrc2027.ai.studio"
+TMA_URL = "https://cashrc2027.ai.studio"
+
+# Cloudflare Cron Trigger:
+# Processes queued broadcast jobs (~25 msg/sec with 429 retry_after handling)
+# and periodically verifies bot admin status in force_channels.
+[triggers]
+crons = ["* * * * *"]
