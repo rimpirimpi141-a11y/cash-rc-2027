@@ -365,20 +365,25 @@ export function createBot(env: Env): Bot {
     const req = ctx.chatJoinRequest;
     const chatId = String(req.chat.id);
     const tgId = req.from.id;
-    const username = req.chat.username ? `@${req.chat.username}` : '';
+    const username = req.chat.username ? `@${req.chat.username.toLowerCase()}` : '';
 
     const active = await getActiveChannels(env.DB);
-    const match = active.find((c) => c.chat_id === chatId || (username && c.chat_id === username));
+    const match = active.find(
+      (c) => c.chat_id === chatId || (username && c.chat_id.toLowerCase() === username),
+    );
     if (!match) return;
 
     await recordJoinRequest(env.DB, tgId, match.chat_id);
-    await sendLogChannelEvent(
-      env,
-      tgQuoteLog(
-        'JOIN REQUEST RECORDED',
-        [`User: <code>${tgId}</code>`, `Channel: <b>${escapeHtml(match.title)}</b>`],
-        EMOJI_IDS.telegram,
+    runInBackground(
+      sendLogChannelEvent(
+        env,
+        tgQuoteLog(
+          'JOIN REQUEST RECORDED',
+          [`User: <code>${tgId}</code>`, `Channel: <b>${escapeHtml(match.title)}</b>`],
+          EMOJI_IDS.telegram,
+        ),
       ),
+      `join_req_log:${tgId}:${match.chat_id}`,
     );
   });
 
@@ -404,17 +409,20 @@ export function createBot(env: Env): Bot {
       title: ch.title,
       reason: `my_chat_member:${nextStatus}`,
     });
-    await sendLogChannelEvent(
-      env,
-      tgQuoteLog(
-        'CHANNEL AUTO-REMOVED',
-        [
-          `Title: <b>${escapeHtml(ch.title)}</b>`,
-          `Chat ID: <code>${escapeHtml(ch.chat_id)}</code>`,
-          `Reason: Bot status changed to <b>${escapeHtml(nextStatus)}</b>.`,
-        ],
-        EMOJI_IDS.warningTriangle,
+    runInBackground(
+      sendLogChannelEvent(
+        env,
+        tgQuoteLog(
+          'CHANNEL AUTO-REMOVED',
+          [
+            `Title: <b>${escapeHtml(ch.title)}</b>`,
+            `Chat ID: <code>${escapeHtml(ch.chat_id)}</code>`,
+            `Reason: Bot status changed to <b>${escapeHtml(nextStatus)}</b>.`,
+          ],
+          EMOJI_IDS.warningTriangle,
+        ),
       ),
+      `ch_autorm_log:${ch.chat_id}`,
     );
   });
 
@@ -425,10 +433,11 @@ export function createBot(env: Env): Bot {
     const tgId = update.new_chat_member.user.id;
     const prevStatus = update.old_chat_member.status;
     const nextStatus = update.new_chat_member.status;
+    const username = update.chat.username ? `@${update.chat.username.toLowerCase()}` : '';
 
     const active = await getActiveChannels(env.DB);
     const match = active.find(
-      (c) => c.chat_id === chatId || (update.chat.username && c.chat_id === `@${update.chat.username}`),
+      (c) => c.chat_id === chatId || (username && c.chat_id.toLowerCase() === username),
     );
     if (!match) return;
 
@@ -450,7 +459,7 @@ export function createBot(env: Env): Bot {
         .run()
         .catch(() => undefined);
     } else if (leftNow) {
-      await handleChannelLeavePenalty(env, tgId, match.chat_id);
+      runInBackground(handleChannelLeavePenalty(env, tgId, match.chat_id), `leave_penalty:${tgId}:${match.chat_id}`);
     }
   });
 
@@ -503,17 +512,18 @@ export function createBot(env: Env): Bot {
     }
 
     const gate = await verifyUserForceChannels(env, tgId, 'bot_start');
-    if (!gate.passed) {
-      await ctx.reply(
+    const actionableMissing = gate.missing.filter((c) => isSafeExternalUrl(c.invite_link));
+    if (!gate.passed && actionableMissing.length > 0) {
+      await replyGuaranteed(
+        ctx,
+        tgId,
+        'rejoin_channels',
         tgQuoteLog(
           'RE-JOIN REQUIRED CHANNELS',
-          gate.missing.map((c, idx) => `${idx + 1}. <b>${escapeHtml(c.title)}</b>`),
+          actionableMissing.map((c, idx) => `${idx + 1}. <b>${escapeHtml(c.title)}</b>`),
           EMOJI_IDS.warningTriangle,
         ),
-        {
-          parse_mode: 'HTML',
-          reply_markup: forceJoinInlineMarkup(gate.missing),
-        },
+        forceJoinInlineMarkup(actionableMissing),
       );
       return false;
     }
@@ -677,8 +687,9 @@ export function createBot(env: Env): Bot {
               return tgId === PRIMARY_ADMIN_ID;
             })();
 
-      // Stage 1: Force Channels (compact 2-per-row buttons)
-      if (!gate.passed && gate.missing.length > 0) {
+      // Stage 1: Force Channels (compact 2-per-row buttons — ONLY show when actionable URL buttons exist)
+      const actionableMissing = gate.missing.filter((ch) => isSafeExternalUrl(ch.invite_link));
+      if (!gate.passed && actionableMissing.length > 0) {
         currentStep = 'reply_force_channels';
         await replyGuaranteed(
           ctx,
@@ -690,7 +701,7 @@ export function createBot(env: Env): Bot {
               ['Join all required channels below (join requests count too), then tap <b>Verify Channels</b>.'],
               EMOJI_IDS.warningTriangle,
             ),
-          forceJoinInlineMarkup(gate.missing),
+          forceJoinInlineMarkup(actionableMissing),
         );
         return;
       }
@@ -758,10 +769,15 @@ export function createBot(env: Env): Bot {
     const tgId = ctx.from.id;
     try {
       const gate = await verifyUserForceChannels(env, tgId, 'bot_start');
-      if (!gate.passed && gate.missing.length > 0) {
+      const actionableMissing = gate.missing.filter((ch) => isSafeExternalUrl(ch.invite_link));
+      if (!gate.passed && actionableMissing.length > 0) {
         await ctx.answerCallbackQuery({
-          text: `Join ${gate.missing.length} remaining channel(s) first.`,
+          text: `Join ${actionableMissing.length} remaining channel(s) first.`,
           show_alert: true,
+        }).catch(() => undefined);
+        // Ensure the message keeps actionable side-by-side buttons + Verify Channels
+        await ctx.editMessageReplyMarkup({
+          reply_markup: forceJoinInlineMarkup(actionableMissing) as NonNullable<Parameters<typeof ctx.editMessageReplyMarkup>[0]>['reply_markup'],
         }).catch(() => undefined);
         return;
       }

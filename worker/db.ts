@@ -1,5 +1,5 @@
 import { fetchWithTimeout, runInBackground } from './bg';
-import { maskDeviceHash, maskRcCode, signTestInitData, verifyTelegramInitData } from './crypto';
+import { isSafeExternalUrl, maskDeviceHash, maskRcCode, signTestInitData, verifyTelegramInitData } from './crypto';
 import {
   EMOJI_IDS,
   escapeHtml,
@@ -1108,7 +1108,7 @@ export async function recordJoinRequest(db: D1Database, tgId: number, chatId: st
          joined_at = CASE WHEN channel_joins.left_at IS NULL THEN channel_joins.joined_at ELSE excluded.joined_at END,
          left_at = CASE WHEN channel_joins.left_at IS NULL THEN NULL ELSE -1 END`,
     )
-    .bind(tgId, chatId, now)
+    .bind(tgId, chatId.trim(), now)
     .run();
 }
 
@@ -1276,42 +1276,116 @@ export async function verifyUserForceChannels(
   env: Env,
   tgId: number,
   stage: ForceChannelStage,
-): Promise<{ passed: boolean; missing: ForceChannelRow[]; disabledCount: number }> {
+): Promise<{ passed: boolean; missing: ForceChannelRow[]; disabledCount: number; bypassReason?: string }> {
   let channels: ForceChannelRow[] = [];
   try {
     channels = await getActiveChannels(env.DB, stage);
   } catch (err) {
-    console.warn(`[channels] getActiveChannels user_id=${tgId} stage=${stage}:`, err instanceof Error ? err.message : String(err));
-    return { passed: true, missing: [], disabledCount: 0 };
+    console.warn(
+      '[force_channel_diag]',
+      JSON.stringify({
+        user_id: tgId,
+        stage,
+        active_channel_count: 0,
+        per_channel: [],
+        join_request_found: false,
+        bypass_reason: 'db_error_get_active_channels',
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+    return { passed: true, missing: [], disabledCount: 0, bypassReason: 'db_error_get_active_channels' };
   }
 
-  if (channels.length === 0) return { passed: true, missing: [], disabledCount: 0 };
-  if (!env.BOT_TOKEN) return { passed: false, missing: channels, disabledCount: 0 };
+  if (channels.length === 0) {
+    console.info(
+      '[force_channel_diag]',
+      JSON.stringify({
+        user_id: tgId,
+        stage,
+        active_channel_count: 0,
+        per_channel: [],
+        join_request_found: false,
+        bypass_reason: 'zero_active_channels',
+      }),
+    );
+    return { passed: true, missing: [], disabledCount: 0, bypassReason: 'zero_active_channels' };
+  }
+
+  if (!env.BOT_TOKEN) {
+    console.warn(
+      '[force_channel_diag]',
+      JSON.stringify({
+        user_id: tgId,
+        stage,
+        active_channel_count: channels.length,
+        per_channel: [],
+        join_request_found: false,
+        bypass_reason: 'missing_bot_token',
+      }),
+    );
+    return { passed: true, missing: [], disabledCount: channels.length, bypassReason: 'missing_bot_token' };
+  }
 
   const now = Date.now();
+  const diagChannels: Array<{
+    chat_id: string;
+    title: string;
+    status: string;
+    error?: string;
+    join_request_found: boolean;
+    invite_valid: boolean;
+    outcome: 'joined' | 'missing' | 'disabled' | 'unreachable_skipped' | 'invalid_invite_skipped';
+  }> = [];
 
-  // Check ALL active channels concurrently with short timeouts instead of slow sequential loops
+  // Check ALL active channels concurrently with short timeouts + stored join_request fallback
   const outcomes = await Promise.allSettled(
-    channels.map(async (ch): Promise<{ kind: 'joined' | 'missing' | 'disabled'; channel: ForceChannelRow }> => {
-      try {
-        const res = await fetchWithTimeout(
+    channels.map(async (ch): Promise<{
+      kind: 'joined' | 'missing' | 'disabled' | 'unreachable_skipped' | 'invalid_invite_skipped';
+      channel: ForceChannelRow;
+      status: string;
+      error?: string;
+      joinRequestFound: boolean;
+      inviteValid: boolean;
+    }> => {
+      const inviteValid = isSafeExternalUrl(ch.invite_link);
+      let joinRequestFound = false;
+      let tgStatus = 'unchecked';
+      let tgError: string | undefined;
+
+      // Always fetch stored channel_joins / chat_join_requests state alongside live Telegram check
+      const [cmResult, joinRowResult] = await Promise.allSettled([
+        fetchWithTimeout(
           `https://api.telegram.org/bot${env.BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(ch.chat_id)}&user_id=${tgId}`,
           undefined,
           2500,
-        );
-        const data = (await res.json().catch(() => ({ ok: false }))) as {
-          ok: boolean;
-          description?: string;
-          result?: { status: string };
-        };
+        ).then(async (res) => {
+          const json = (await res.json().catch(() => ({ ok: false, description: `http_${res.status}_bad_json` }))) as {
+            ok: boolean;
+            description?: string;
+            result?: { status: string; is_member?: boolean };
+          };
+          return { httpStatus: res.status, json };
+        }),
+        env.DB
+          .prepare('SELECT id, left_at FROM channel_joins WHERE tg_id = ? AND LOWER(chat_id) = LOWER(?)')
+          .bind(tgId, ch.chat_id)
+          .first<{ id: number; left_at: number | null }>(),
+      ]);
 
-        if (data.ok) {
-          const status = data.result?.status;
-          const joined =
-            status === 'member' || status === 'administrator' || status === 'creator' || status === 'restricted';
+      const joinRow = joinRowResult.status === 'fulfilled' ? joinRowResult.value : null;
+      joinRequestFound = Boolean(joinRow && joinRow.left_at === -1);
 
-          if (joined) {
-            // Upsert channel_joins in background so /start replies instantaneously
+      if (cmResult.status === 'fulfilled') {
+        const { httpStatus, json } = cmResult.value;
+        if (json.ok && json.result?.status) {
+          tgStatus = json.result.status;
+          const isJoined =
+            tgStatus === 'member' ||
+            tgStatus === 'administrator' ||
+            tgStatus === 'creator' ||
+            (tgStatus === 'restricted' && json.result.is_member !== false);
+
+          if (isJoined) {
             runInBackground(
               env.DB
                 .prepare(
@@ -1323,55 +1397,112 @@ export async function verifyUserForceChannels(
                 .run(),
               `channel_join_upsert:${tgId}:${ch.chat_id}`,
             );
-            return { kind: 'joined', channel: ch };
+            return { kind: 'joined', channel: ch, status: tgStatus, joinRequestFound, inviteValid };
           }
         } else {
-          const desc = String(data.description || '').toLowerCase();
-          // If bot appears kicked/not admin/chat not found, audit in background (never block /start)
-          if (/chat not found|bot was kicked|not a member|need administrator|forbidden|inaccessible/.test(desc)) {
-            console.warn(`[channels] bot access warning user_id=${tgId} channel=${ch.chat_id}: ${data.description}`);
+          tgStatus = `api_error_${httpStatus}`;
+          tgError = json.description || `HTTP ${httpStatus}`;
+          const desc = tgError.toLowerCase();
+
+          // Dead/inaccessible/bot-lost-admin channel: do NOT trap normal users in an infinite loop
+          if (
+            /chat not found|bot was kicked|bot is not a member|not a member|need administrator|forbidden|inaccessible|member list is inaccessible|not enough rights|channel_private/.test(
+              desc,
+            )
+          ) {
             runInBackground(checkBotAdminInChannel(env, ch), `audit_ch_admin:${ch.chat_id}`);
-            return { kind: 'disabled', channel: ch };
+            return { kind: 'disabled', channel: ch, status: tgStatus, error: tgError, joinRequestFound, inviteValid };
+          }
+
+          // Transient Telegram API error / rate limit: honor stored join request or verified join, else skip trap
+          if (httpStatus === 429 || httpStatus >= 500 || /too many requests|internal server|bad gateway|gateway timeout/.test(desc)) {
+            if (joinRequestFound || (joinRow && joinRow.left_at === null)) {
+              return { kind: 'joined', channel: ch, status: tgStatus, error: tgError, joinRequestFound, inviteValid };
+            }
+            return { kind: 'unreachable_skipped', channel: ch, status: tgStatus, error: tgError, joinRequestFound, inviteValid };
           }
         }
-
-        // Check pending join request (left_at = -1) or leave penalty trigger
-        const joinRow = await env.DB
-          .prepare('SELECT id, left_at FROM channel_joins WHERE tg_id = ? AND chat_id = ?')
-          .bind(tgId, ch.chat_id)
-          .first<{ id: number; left_at: number | null }>()
-          .catch(() => null);
-
-        if (joinRow && joinRow.left_at === -1) {
-          return { kind: 'joined', channel: ch };
+      } else {
+        tgStatus = 'network_or_timeout';
+        tgError = cmResult.reason instanceof Error ? cmResult.reason.message : String(cmResult.reason);
+        if (joinRequestFound || (joinRow && joinRow.left_at === null)) {
+          return { kind: 'joined', channel: ch, status: tgStatus, error: tgError, joinRequestFound, inviteValid };
         }
-
-        if (joinRow && joinRow.left_at === null) {
-          runInBackground(handleChannelLeavePenalty(env, tgId, ch.chat_id), `leave_penalty:${tgId}:${ch.chat_id}`);
-        }
-
-        return { kind: 'missing', channel: ch };
-      } catch (err) {
-        console.warn(
-          `[channels] check failed user_id=${tgId} channel=${ch.chat_id}:`,
-          err instanceof Error ? err.message : String(err),
-        );
-        return { kind: 'missing', channel: ch };
+        return { kind: 'unreachable_skipped', channel: ch, status: tgStatus, error: tgError, joinRequestFound, inviteValid };
       }
+
+      // Stored pending chat_join_request (approval-required private channel) passes the gate
+      if (joinRequestFound) {
+        return { kind: 'joined', channel: ch, status: tgStatus, error: tgError, joinRequestFound: true, inviteValid };
+      }
+
+      // Never trap users on a missing channel that has no valid clickable invite URL
+      if (!inviteValid) {
+        return {
+          kind: 'invalid_invite_skipped',
+          channel: ch,
+          status: tgStatus,
+          error: tgError || 'invalid_invite_link',
+          joinRequestFound,
+          inviteValid: false,
+        };
+      }
+
+      if (joinRow && joinRow.left_at === null) {
+        runInBackground(handleChannelLeavePenalty(env, tgId, ch.chat_id), `leave_penalty:${tgId}:${ch.chat_id}`);
+      }
+
+      return { kind: 'missing', channel: ch, status: tgStatus, error: tgError, joinRequestFound, inviteValid };
     }),
   );
 
   const missing: ForceChannelRow[] = [];
   let disabledCount = 0;
+  let skippedCount = 0;
+  let anyJoinRequestFound = false;
 
   for (const outcome of outcomes) {
     if (outcome.status === 'fulfilled') {
-      if (outcome.value.kind === 'missing') missing.push(outcome.value.channel);
-      else if (outcome.value.kind === 'disabled') disabledCount++;
+      const val = outcome.value;
+      if (val.joinRequestFound) anyJoinRequestFound = true;
+      diagChannels.push({
+        chat_id: val.channel.chat_id,
+        title: val.channel.title,
+        status: val.status,
+        ...(val.error ? { error: val.error } : {}),
+        join_request_found: val.joinRequestFound,
+        invite_valid: val.inviteValid,
+        outcome: val.kind,
+      });
+      if (val.kind === 'missing') missing.push(val.channel);
+      else if (val.kind === 'disabled') disabledCount++;
+      else if (val.kind === 'unreachable_skipped' || val.kind === 'invalid_invite_skipped') skippedCount++;
     }
   }
 
-  return { passed: missing.length === 0, missing, disabledCount };
+  let bypassReason: string | undefined;
+  if (missing.length === 0) {
+    if (disabledCount === channels.length) bypassReason = 'all_channels_inaccessible';
+    else if (skippedCount > 0 && disabledCount + skippedCount === channels.length) bypassReason = 'all_channels_unreachable';
+    else if (skippedCount > 0) bypassReason = 'partial_unreachable_skipped';
+  }
+
+  // Temporary diagnostic log ONLY inside force-channel gate handler
+  console.info(
+    '[force_channel_diag]',
+    JSON.stringify({
+      user_id: tgId,
+      stage,
+      active_channel_count: channels.length,
+      missing_count: missing.length,
+      disabled_count: disabledCount,
+      join_request_found: anyJoinRequestFound,
+      bypass_reason: bypassReason || null,
+      per_channel: diagChannels,
+    }),
+  );
+
+  return { passed: missing.length === 0, missing, disabledCount, bypassReason };
 }
 
 export async function handleChannelLeavePenalty(
