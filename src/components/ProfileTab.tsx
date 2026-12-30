@@ -121,7 +121,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
                       )}
                       <div className="min-w-0">
                         <p className="text-sm font-semibold text-slate-900 font-mono tabular-nums">
-                          ₹{w.gross_amount} — {isApproved ? w.masked_code : isRejected ? 'Refunded' : 'Pending Review'}
+                          ₹{w.gross_amount} — {isApproved ? w.masked_code : isRejected ? 'Refunded' : 'Processing'}
                         </p>
                         <p className="text-xs text-slate-500">
                           {new Date(w.created_at).toLocaleDateString('en-IN', { dateStyle: 'medium' })}

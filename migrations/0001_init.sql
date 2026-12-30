@@ -82,7 +82,7 @@ CREATE TABLE IF NOT EXISTS rc_stock (
   FOREIGN KEY (claimed_by) REFERENCES users(tg_id) ON DELETE SET NULL
 );
 
--- 7. Withdrawals & Payout Queue (pending -> approved/rejected)
+-- 7. Instant stock-backed withdrawals & receipts
 CREATE TABLE IF NOT EXISTS withdrawals (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   tg_id INTEGER NOT NULL,
@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS withdrawals (
   net_rc_value INTEGER NOT NULL,
   rc_code TEXT NOT NULL,
   masked_code TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending',
+  status TEXT NOT NULL DEFAULT 'completed',
   created_at INTEGER NOT NULL,
   FOREIGN KEY (tg_id) REFERENCES users(tg_id) ON DELETE CASCADE
 );
@@ -158,6 +158,7 @@ CREATE INDEX IF NOT EXISTS idx_users_device_hash ON users(device_hash);
 CREATE INDEX IF NOT EXISTS idx_channel_joins_tg_left ON channel_joins(tg_id, left_at);
 CREATE INDEX IF NOT EXISTS idx_channel_joins_chat_id ON channel_joins(chat_id);
 CREATE INDEX IF NOT EXISTS idx_rc_stock_status ON rc_stock(status);
+CREATE INDEX IF NOT EXISTS idx_rc_stock_denom_status ON rc_stock(denomination, status);
 CREATE INDEX IF NOT EXISTS idx_withdrawals_tg_id ON withdrawals(tg_id);
 CREATE INDEX IF NOT EXISTS idx_withdrawals_status ON withdrawals(status);
 CREATE INDEX IF NOT EXISTS idx_broadcast_jobs_status ON broadcast_jobs(status);
@@ -181,6 +182,6 @@ INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES
   ('leave_window_hours', '30', strftime('%s', 'now') * 1000),
   ('device_verify_enabled', '1', strftime('%s', 'now') * 1000),
   ('logs_channel_id', '', strftime('%s', 'now') * 1000),
-  ('total_funds', '650', strftime('%s', 'now') * 1000),
+  ('total_funds', '0', strftime('%s', 'now') * 1000),
   ('extra_admin_ids', '', strftime('%s', 'now') * 1000),
   ('maintenance_mode', '0', strftime('%s', 'now') * 1000);

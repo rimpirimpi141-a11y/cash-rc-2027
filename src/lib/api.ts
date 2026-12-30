@@ -29,10 +29,16 @@ export function initTelegramWebApp() {
 
 export async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const apiBase = ((import.meta.env?.VITE_API_BASE_URL as string | undefined) || '').trim().replace(/\/+$/, '');
-  const targetUrl = path.startsWith('http://') || path.startsWith('https://') ? path : `${apiBase}${path}`;
+  const method = (options.method || 'GET').toUpperCase();
+  let targetUrl = path.startsWith('http://') || path.startsWith('https://') ? path : `${apiBase}${path}`;
+  if (method === 'GET') {
+    const sep = targetUrl.includes('?') ? '&' : '?';
+    targetUrl = `${targetUrl}${sep}_t=${Date.now()}`;
+  }
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'Cache-Control': 'no-cache',
     ...((options.headers as Record<string, string>) || {}),
   };
 
@@ -46,6 +52,7 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
 
   const res = await fetch(targetUrl, {
     ...options,
+    cache: 'no-store',
     headers,
   });
 

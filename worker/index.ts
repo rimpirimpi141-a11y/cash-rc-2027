@@ -69,6 +69,8 @@ app.get('/webhook', (c) => {
     ok: true,
     status: 'ready',
     webhook_secret_enabled: secretEnabled,
+    payout_mode: 'instant_stock',
+    allowed_updates: ['message', 'callback_query', 'chat_member', 'my_chat_member', 'chat_join_request'],
     mini_app_url: getMiniAppUrl(c.env),
   });
 });
@@ -118,7 +120,7 @@ export default {
   fetch: app.fetch,
 
   // Cron Trigger: processes queued broadcast batches (~25 msg/sec),
-  // audits bot admin health across active force channels,
+  // continuously audits bot admin health across active force channels (every 2 min),
   // and keeps the Telegram WebApp Menu Button synced to MINI_APP_URL.
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
@@ -136,7 +138,7 @@ export default {
           if (minute === 0) {
             await syncMiniAppMenuButton(env);
           }
-          if (minute % 10 === 0) {
+          if (minute % 2 === 0) {
             const { results } = await env.DB
               .prepare('SELECT * FROM force_channels WHERE is_active = 1')
               .all<ForceChannelRow>();

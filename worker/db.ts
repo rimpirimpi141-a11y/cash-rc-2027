@@ -52,7 +52,7 @@ const DEFAULT_SETTINGS: Record<string, string> = {
   leave_window_hours: '30',
   device_verify_enabled: '1',
   logs_channel_id: '',
-  total_funds: '650',
+  total_funds: '0',
   extra_admin_ids: '',
   maintenance_mode: '0',
 };
@@ -334,6 +334,10 @@ export async function creditVerifiedSignupAndReferral(
   const settings = await getSettings(env.DB);
   const user = await getUser(env.DB, tgId);
   if (!user || user.is_banned) return { signupCredited: false, referrerCredited: false };
+  // Never credit signup or referral bonus until Device Shield passes (keeps bot & Mini App strictly synced at ₹0 until verified)
+  if (settings.device_verify_enabled && !user.device_verified) {
+    return { signupCredited: false, referrerCredited: false };
+  }
 
   const existingGrant = await env.DB
     .prepare("SELECT id FROM audit_logs WHERE event_type = 'signup_bonus_credited' AND tg_id = ? LIMIT 1")
@@ -458,160 +462,167 @@ export async function claimDailyBonus(
 }
 
 /**
- * Places a withdrawal request into the Admin Payout Queue (deducts user balance atomically).
- * Default clean ₹10 per withdrawal (respects dynamic admin settings).
+ * Admin-only helper: returns RC Stock inventory breakdown by denomination.
+ * Never expose this to regular user API responses or user-facing bot menus.
  */
-export async function requestWithdrawalToQueue(
+export async function getRcStockSummary(
+  db: D1Database,
+): Promise<{ totalUnused: number; totalClaimed: number; byDenom: Array<{ denomination: number; unused: number; claimed: number }> }> {
+  const { results } = await db
+    .prepare(
+      `SELECT denomination,
+              SUM(CASE WHEN status = 'unused' THEN 1 ELSE 0 END) AS unused,
+              SUM(CASE WHEN status = 'claimed' THEN 1 ELSE 0 END) AS claimed
+       FROM rc_stock
+       GROUP BY denomination
+       ORDER BY denomination ASC`,
+    )
+    .all<{ denomination: number; unused: number; claimed: number }>();
+
+  let totalUnused = 0;
+  let totalClaimed = 0;
+  const byDenom = (results || []).map((r) => {
+    const unused = Number(r.unused || 0);
+    const claimed = Number(r.claimed || 0);
+    totalUnused += unused;
+    totalClaimed += claimed;
+    return { denomination: Number(r.denomination), unused, claimed };
+  });
+
+  return { totalUnused, totalClaimed, byDenom };
+}
+
+/**
+ * Instant atomic stock-backed withdrawal:
+ * - Verifies balance, Device Shield, Live Funds pool, and available RC code in stock.
+ * - Claims one unused code, deducts user balance, decrements Live Funds pool, records receipt as 'completed'.
+ * - Immediately delivers full code to user receipt/chat & logs masked code (***27828) to Logs Group.
+ * - Never leaks raw stock counts to normal users.
+ */
+export async function processInstantStockWithdrawal(
   env: Env,
   tgId: number,
-): Promise<{ ok: boolean; error?: string; withdrawal?: WithdrawalRow; newBalance?: number }> {
+  opts?: { sendBotReceipt?: boolean },
+): Promise<{
+  ok: boolean;
+  error?: string;
+  withdrawal?: WithdrawalRow;
+  newBalance?: number;
+  remainingFunds?: number;
+}> {
   await enableForeignKeys(env.DB);
   const settings = await getSettings(env.DB);
   const user = await getUser(env.DB, tgId);
 
   if (!user) return { ok: false, error: 'Account not found' };
   if (user.is_banned) return { ok: false, error: 'Account is suspended' };
-  if (settings.maintenance_mode) return { ok: false, error: 'Withdrawals are paused for maintenance' };
+  if (settings.maintenance_mode) return { ok: false, error: 'Withdrawals are temporarily paused for maintenance.' };
   if (settings.device_verify_enabled && !user.device_verified) {
-    return { ok: false, error: 'Complete Device Shield verification first' };
+    return { ok: false, error: 'Complete Device Shield verification in the Mini App first.' };
   }
 
   const gross = settings.withdraw_amount;
   const fee = settings.withdraw_fee;
   const net = settings.net_rc_value;
+  const requiredBalance = Math.max(settings.min_withdraw, gross);
 
-  if (user.balance < settings.min_withdraw || user.balance < gross) {
-    return { ok: false, error: `Minimum withdrawal balance is INR ${Math.max(settings.min_withdraw, gross)}` };
+  if (user.balance < requiredBalance) {
+    return { ok: false, error: `Minimum withdrawal balance is INR ${requiredBalance}.` };
   }
-  if (settings.total_funds < net) {
+  if (settings.total_funds < gross) {
     return { ok: false, error: 'Live Funds pool is temporarily low. Please try again after restock.' };
   }
 
+  // Pick one unused code matching the RC denomination (fallback to no-stock user-safe message without revealing counts)
+  let stock = await env.DB
+    .prepare("SELECT * FROM rc_stock WHERE status = 'unused' AND denomination = ? ORDER BY id ASC LIMIT 1")
+    .bind(net)
+    .first<RcStockRow>();
+  if (!stock && gross !== net) {
+    stock = await env.DB
+      .prepare("SELECT * FROM rc_stock WHERE status = 'unused' AND denomination = ? ORDER BY id ASC LIMIT 1")
+      .bind(gross)
+      .first<RcStockRow>();
+  }
+  if (!stock) {
+    return {
+      ok: false,
+      error: `INR ${net} Play Store codes are temporarily out of supply. Please check back shortly.`,
+    };
+  }
+
   const now = Date.now();
-  const batchRes = await env.DB.batch([
+  const masked = maskRcCode(stock.code);
+
+  // Step 1: Atomically claim code + deduct user balance only if code was claimed + insert completed receipt
+  const claimBatch = await env.DB.batch([
+    env.DB
+      .prepare("UPDATE rc_stock SET status = 'claimed', claimed_by = ?, claimed_at = ? WHERE id = ? AND status = 'unused'")
+      .bind(tgId, now, stock.id),
     env.DB
       .prepare(
         `UPDATE users
          SET balance = balance - ?,
              total_withdrawn = total_withdrawn + ?,
              updated_at = ?
-         WHERE tg_id = ? AND balance >= ?`,
+         WHERE tg_id = ? AND balance >= ?
+           AND EXISTS (SELECT 1 FROM rc_stock WHERE id = ? AND status = 'claimed' AND claimed_by = ? AND claimed_at = ?)`,
       )
-      .bind(gross, gross, now, tgId, gross),
+      .bind(gross, gross, now, tgId, requiredBalance, stock.id, tgId, now),
     env.DB
       .prepare(
         `INSERT INTO withdrawals (tg_id, gross_amount, fee_amount, net_rc_value, rc_code, masked_code, status, created_at)
-         SELECT ?, ?, ?, ?, 'PENDING', 'PENDING', 'pending', ?
-         WHERE changes() > 0`,
+         SELECT ?, ?, ?, ?, ?, ?, 'completed', ?
+         WHERE changes() = 1`,
       )
-      .bind(tgId, gross, fee, net, now),
+      .bind(tgId, gross, fee, net, stock.code, masked, now),
   ]);
 
-  if ((batchRes[0].meta.changes ?? 0) !== 1 || (batchRes[1].meta.changes ?? 0) !== 1) {
-    return { ok: false, error: 'Insufficient balance or concurrent request detected' };
+  const claimedOk = (claimBatch[0].meta.changes ?? 0) === 1;
+  const debitedOk = (claimBatch[1].meta.changes ?? 0) === 1;
+  const insertedOk = (claimBatch[2].meta.changes ?? 0) === 1;
+
+  if (!claimedOk || !debitedOk || !insertedOk) {
+    // Roll back claimed stock row if balance deduction failed concurrently
+    if (claimedOk && !debitedOk) {
+      await env.DB
+        .prepare("UPDATE rc_stock SET status = 'unused', claimed_by = NULL, claimed_at = NULL WHERE id = ? AND claimed_by = ? AND claimed_at = ?")
+        .bind(stock.id, tgId, now)
+        .run()
+        .catch(() => undefined);
+    }
+    return { ok: false, error: 'Could not complete payout due to a concurrent update. Please try again.' };
   }
+
+  // Step 2: Atomically decrement Live Funds pool cleanly (e.g. ₹650 -> ₹640 on ₹10 payout)
+  const freshSettings = await getSettings(env.DB);
+  const nextFunds = Math.max(0, freshSettings.total_funds - gross);
+  await setSetting(env.DB, 'total_funds', String(nextFunds));
 
   const withdrawal = await env.DB
     .prepare('SELECT * FROM withdrawals WHERE tg_id = ? ORDER BY id DESC LIMIT 1')
     .bind(tgId)
     .first<WithdrawalRow>();
 
-  await logAudit(env.DB, 'withdrawal_requested', tgId, {
+  await logAudit(env.DB, 'withdrawal_instant_completed', tgId, {
     withdrawal_id: withdrawal?.id,
     gross,
     fee,
     net,
-  });
-
-  await sendLogChannelEvent(
-    env,
-    tgQuoteLog(
-      'WITHDRAWAL REQUESTED',
-      [
-        `User: <code>${tgId}</code> (${escapeHtml(user.first_name || 'Member')})`,
-        `Request ID: <code>#${withdrawal?.id ?? 0}</code>`,
-        `Amount: <b>INR ${gross}</b> (Queued for approval)`,
-        `Live Funds Available: <b>INR ${settings.total_funds}</b>`,
-      ],
-      EMOJI_IDS.playStoreAlt,
-    ),
-  );
-
-  const updatedUser = await getUser(env.DB, tgId);
-  return { ok: true, withdrawal: withdrawal!, newBalance: updatedUser?.balance ?? Math.max(0, user.balance - gross) };
-}
-
-/**
- * Admin action: Approve a pending withdrawal from the Payout Queue.
- * Assigns an unused RC stock code, deducts live funds pool, sends quote-styled receipt.
- */
-export async function approvePendingWithdrawal(
-  env: Env,
-  withdrawalId: number,
-  adminTgId: number,
-): Promise<{ ok: boolean; error?: string; withdrawal?: WithdrawalRow; remainingFunds?: number }> {
-  await enableForeignKeys(env.DB);
-  const w = await env.DB.prepare('SELECT * FROM withdrawals WHERE id = ?').bind(withdrawalId).first<WithdrawalRow>();
-  if (!w) return { ok: false, error: 'Withdrawal not found' };
-  if (w.status !== 'pending') return { ok: false, error: `Request is already ${w.status}` };
-
-  const stock = await env.DB
-    .prepare("SELECT * FROM rc_stock WHERE status = 'unused' ORDER BY id ASC LIMIT 1")
-    .first<RcStockRow>();
-  if (!stock) {
-    return { ok: false, error: 'No unused Play Store codes in RC Stock. Add stock before approving.' };
-  }
-
-  const now = Date.now();
-  const masked = maskRcCode(stock.code);
-  const settings = await getSettings(env.DB);
-  const nextFunds = Math.max(0, settings.total_funds - w.net_rc_value);
-
-  const batchRes = await env.DB.batch([
-    env.DB
-      .prepare("UPDATE rc_stock SET status = 'claimed', claimed_by = ?, claimed_at = ? WHERE id = ? AND status = 'unused'")
-      .bind(w.tg_id, now, stock.id),
-    env.DB
-      .prepare(
-        `UPDATE withdrawals
-         SET status = 'approved', rc_code = ?, masked_code = ?
-         WHERE id = ? AND status = 'pending' AND changes() > 0`,
-      )
-      .bind(stock.code, masked, w.id),
-    env.DB
-      .prepare(
-        `INSERT INTO settings (key, value, updated_at) VALUES ('total_funds', ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-      )
-      .bind(String(nextFunds), now),
-  ]);
-
-  if ((batchRes[0].meta.changes ?? 0) !== 1 || (batchRes[1].meta.changes ?? 0) !== 1) {
-    return { ok: false, error: 'Concurrent approval conflict. Refresh Payout Queue.' };
-  }
-
-  await logAudit(env.DB, 'withdrawal_approved', w.tg_id, {
-    withdrawal_id: w.id,
-    by_admin: adminTgId,
-    gross: w.gross_amount,
-    fee: w.fee_amount,
-    net: w.net_rc_value,
     masked_code: masked,
     remaining_funds: nextFunds,
   });
 
-  // Notify user with receipt
-  if (env.BOT_TOKEN) {
+  if (opts?.sendBotReceipt !== false && env.BOT_TOKEN) {
     await sendTelegramMessageSafe(
       env.BOT_TOKEN,
-      w.tg_id,
+      tgId,
       tgQuoteLog(
-        'PAYOUT APPROVED',
+        'INSTANT PAYOUT DELIVERED',
         [
-          `Receipt: <code>#${w.id}</code>`,
-          `Requested: <b>INR ${w.gross_amount}</b>`,
-          ...(w.fee_amount > 0 ? [`Fee: <b>INR ${w.fee_amount}</b>`] : []),
-          `Play Store RC Value: <b>INR ${w.net_rc_value}</b>`,
+          `Receipt: <code>#${withdrawal?.id ?? 0}</code>`,
+          `Deducted: <b>INR ${gross}</b>` + (fee > 0 ? ` (Fee INR ${fee})` : ''),
+          `Play Store RC Value: <b>INR ${net}</b>`,
           `Code: <code>${escapeHtml(stock.code)}</code>`,
           `Ref: <code>${escapeHtml(masked)}</code>`,
         ],
@@ -620,94 +631,28 @@ export async function approvePendingWithdrawal(
     );
   }
 
-  // Notify logs group with masked code
   await sendLogChannelEvent(
     env,
     tgQuoteLog(
-      'PAYOUT SETTLED',
+      'INSTANT PAYOUT SETTLED',
       [
-        `User: <code>${w.tg_id}</code>`,
-        `Payout: <b>INR ${w.gross_amount}</b> -> <b>INR ${w.net_rc_value}</b>` +
-          (w.fee_amount > 0 ? ` (Fee INR ${w.fee_amount})` : ''),
+        `User: <code>${tgId}</code> (${escapeHtml(user.first_name || 'Member')})`,
+        `Receipt: <code>#${withdrawal?.id ?? 0}</code>`,
+        `Deducted: <b>INR ${gross}</b> -> RC <b>INR ${net}</b>` + (fee > 0 ? ` (Fee INR ${fee})` : ''),
         `Code: <code>${escapeHtml(masked)}</code>`,
         `Live Funds Left: <b>INR ${nextFunds}</b>`,
-        `Approved By: <code>${adminTgId}</code>`,
       ],
       EMOJI_IDS.playStorePrimary,
     ),
   );
 
-  const updated = await env.DB.prepare('SELECT * FROM withdrawals WHERE id = ?').bind(w.id).first<WithdrawalRow>();
-  return { ok: true, withdrawal: updated!, remainingFunds: nextFunds };
-}
-
-/**
- * Admin action: Reject a pending withdrawal and refund the user balance cleanly.
- */
-export async function rejectPendingWithdrawal(
-  env: Env,
-  withdrawalId: number,
-  adminTgId: number,
-): Promise<{ ok: boolean; error?: string }> {
-  const w = await env.DB.prepare('SELECT * FROM withdrawals WHERE id = ?').bind(withdrawalId).first<WithdrawalRow>();
-  if (!w) return { ok: false, error: 'Withdrawal not found' };
-  if (w.status !== 'pending') return { ok: false, error: `Request is already ${w.status}` };
-
-  const now = Date.now();
-  const batchRes = await env.DB.batch([
-    env.DB
-      .prepare("UPDATE withdrawals SET status = 'rejected' WHERE id = ? AND status = 'pending'")
-      .bind(w.id),
-    env.DB
-      .prepare(
-        `UPDATE users
-         SET balance = balance + ?,
-             total_withdrawn = MAX(0, total_withdrawn - ?),
-             updated_at = ?
-         WHERE tg_id = ? AND changes() > 0`,
-      )
-      .bind(w.gross_amount, w.gross_amount, now, w.tg_id),
-  ]);
-
-  if ((batchRes[0].meta.changes ?? 0) !== 1) return { ok: false, error: 'Already processed' };
-
-  await logAudit(env.DB, 'withdrawal_rejected', w.tg_id, {
-    withdrawal_id: w.id,
-    by_admin: adminTgId,
-    refunded: w.gross_amount,
-  });
-
-  if (env.BOT_TOKEN) {
-    await sendTelegramMessageSafe(
-      env.BOT_TOKEN,
-      w.tg_id,
-      tgQuoteLog(
-        'WITHDRAWAL REJECTED',
-        [
-          `Receipt: <code>#${w.id}</code>`,
-          `Refunded: <b>INR ${w.gross_amount}</b> back to your vault.`,
-          `Verify channel joins & Device Shield before re-applying.`,
-        ],
-        EMOJI_IDS.errorCross,
-      ),
-    );
-  }
-
-  await sendLogChannelEvent(
-    env,
-    tgQuoteLog(
-      'WITHDRAWAL REJECTED',
-      [
-        `User: <code>${w.tg_id}</code>`,
-        `Request: <code>#${w.id}</code>`,
-        `Refunded: <b>INR ${w.gross_amount}</b>`,
-        `By Admin: <code>${adminTgId}</code>`,
-      ],
-      EMOJI_IDS.warningTriangle,
-    ),
-  );
-
-  return { ok: true };
+  const updatedUser = await getUser(env.DB, tgId);
+  return {
+    ok: true,
+    withdrawal: withdrawal!,
+    newBalance: updatedUser?.balance ?? Math.max(0, user.balance - gross),
+    remainingFunds: nextFunds,
+  };
 }
 
 export async function redeemGiftcode(
@@ -926,14 +871,176 @@ export async function getActiveChannels(db: D1Database, stage?: ForceChannelStag
 }
 
 /**
- * Returns all force channels with real per-channel attributed join counts from channel_joins.
+ * Records a pending Telegram chat_join_request using left_at = -1 sentinel
+ * so join-request/approval-required channels work cleanly with all 12 existing D1 tables.
+ */
+export async function recordJoinRequest(db: D1Database, tgId: number, chatId: string): Promise<void> {
+  const now = Date.now();
+  await db
+    .prepare(
+      `INSERT INTO channel_joins (tg_id, chat_id, joined_at, left_at, penalty_applied)
+       VALUES (?, ?, ?, -1, 0)
+       ON CONFLICT(tg_id, chat_id) DO UPDATE SET
+         joined_at = CASE WHEN channel_joins.left_at IS NULL THEN channel_joins.joined_at ELSE excluded.joined_at END,
+         left_at = CASE WHEN channel_joins.left_at IS NULL THEN NULL ELSE -1 END`,
+    )
+    .bind(tgId, chatId, now)
+    .run();
+}
+
+/**
+ * Universal Force Channel resolver:
+ * Accepts numeric ID (-100...), @username, public t.me/... link, or private t.me/+... / joinchat link.
+ * Auto-resolves chat metadata via Telegram getChat, checks bot admin rights, and saves to D1.
+ */
+export async function resolveAndSaveForceChannel(
+  env: Env,
+  rawInput: string,
+  stage: ForceChannelStage,
+  opts?: { inviteLinkOverride?: string; titleOverride?: string },
+): Promise<{
+  ok: boolean;
+  needsChatId?: boolean;
+  inviteLink?: string;
+  channel?: ForceChannelRow;
+  error?: string;
+}> {
+  const input = rawInput.trim();
+  if (!input) return { ok: false, error: 'Send a channel ID, @username, or t.me link.' };
+
+  let chatRef = '';
+  let inviteLink = opts?.inviteLinkOverride?.trim() || '';
+  let titleOverride = opts?.titleOverride?.trim() || '';
+
+  // Optional legacy pipe format still supported cleanly
+  if (input.includes('|')) {
+    const parts = input.split('|').map((p) => p.trim());
+    chatRef = parts[0] || '';
+    if (parts[1]) titleOverride = parts[1];
+    if (parts[2]) inviteLink = parts[2];
+    if (parts[3] === 'app_open' || parts[3] === 'bot_start') stage = parts[3];
+  } else if (/^-100\d+$/.test(input) || /^-\d{6,}$/.test(input)) {
+    chatRef = input;
+  } else if (/^@[A-Za-z0-9_]{4,}$/.test(input)) {
+    chatRef = input;
+    if (!inviteLink) inviteLink = `https://t.me/${input.slice(1)}`;
+  } else {
+    const normalized = input.startsWith('http://') || input.startsWith('https://') ? input : `https://${input}`;
+    const privMatch = normalized.match(/^https?:\/\/(?:t\.me|telegram\.me)\/(\+[A-Za-z0-9_-]+|joinchat\/[A-Za-z0-9_-]+)/i);
+    if (privMatch) {
+      return {
+        ok: false,
+        needsChatId: true,
+        inviteLink: normalized,
+        error: 'Private invite link saved. Now send the channel numeric ID (-100...) OR forward any message from that channel.',
+      };
+    }
+    const pubMatch = normalized.match(/^https?:\/\/(?:t\.me|telegram\.me)\/([A-Za-z0-9_]{4,})(?:\/.*)?$/i);
+    if (pubMatch) {
+      chatRef = `@${pubMatch[1]}`;
+      if (!inviteLink) inviteLink = `https://t.me/${pubMatch[1]}`;
+    } else {
+      return {
+        ok: false,
+        error: 'Could not recognize that channel. Send -100..., @username, t.me/name, or t.me/+inviteLink.',
+      };
+    }
+  }
+
+  if (!env.BOT_TOKEN) {
+    return { ok: false, error: 'BOT_TOKEN is missing.' };
+  }
+
+  // Auto-resolve chat info from Telegram Bot API
+  const chatRes = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/getChat?chat_id=${encodeURIComponent(chatRef)}`);
+  const chatData = (await chatRes.json()) as {
+    ok: boolean;
+    result?: { id: number; title?: string; username?: string; invite_link?: string };
+    description?: string;
+  };
+  if (!chatData.ok || !chatData.result) {
+    return {
+      ok: false,
+      error: `Telegram could not access ${chatRef}. Make sure the bot is added as Admin there first. (${chatData.description || 'Not found'})`,
+    };
+  }
+
+  const canonicalChatId = String(chatData.result.id);
+  const resolvedTitle = titleOverride || chatData.result.title || chatData.result.username || canonicalChatId;
+
+  // Verify bot is actually admin right now
+  const meRes = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/getMe`);
+  const meData = (await meRes.json()) as { ok: boolean; result?: { id: number } };
+  if (!meData.ok || !meData.result?.id) {
+    return { ok: false, error: 'Could not verify bot identity.' };
+  }
+
+  const cmRes = await fetch(
+    `https://api.telegram.org/bot${env.BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(canonicalChatId)}&user_id=${meData.result.id}`,
+  );
+  const cmData = (await cmRes.json()) as { ok: boolean; result?: { status: string }; description?: string };
+  const botStatus = cmData.result?.status;
+  if (!cmData.ok || (botStatus !== 'administrator' && botStatus !== 'creator')) {
+    return {
+      ok: false,
+      error: `Bot is NOT an Admin in "${resolvedTitle}". Promote the bot to Admin (with Invite/Manage Join Requests) and try again.`,
+    };
+  }
+
+  // Resolve invite link automatically
+  if (!inviteLink) {
+    if (chatData.result.username) {
+      inviteLink = `https://t.me/${chatData.result.username}`;
+    } else if (chatData.result.invite_link) {
+      inviteLink = chatData.result.invite_link;
+    } else {
+      const expRes = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/exportChatInviteLink`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: canonicalChatId }),
+      });
+      const expData = (await expRes.json()) as { ok: boolean; result?: string };
+      if (expData.ok && expData.result) inviteLink = expData.result;
+    }
+  }
+  if (!inviteLink) {
+    return { ok: false, error: 'Could not generate an invite link. Grant "Invite Users" permission or send the t.me/+ link.' };
+  }
+
+  const now = Date.now();
+  await env.DB
+    .prepare(
+      `INSERT INTO force_channels (chat_id, title, invite_link, stage, is_active, bot_is_admin, last_checked_at, created_at)
+       VALUES (?, ?, ?, ?, 1, 1, ?, ?)
+       ON CONFLICT(chat_id) DO UPDATE SET
+         title = excluded.title,
+         invite_link = excluded.invite_link,
+         stage = excluded.stage,
+         is_active = 1,
+         bot_is_admin = 1,
+         last_checked_at = excluded.last_checked_at`,
+    )
+    .bind(canonicalChatId, resolvedTitle, inviteLink, stage, now, now)
+    .run();
+
+  const saved = await env.DB
+    .prepare('SELECT * FROM force_channels WHERE chat_id = ?')
+    .bind(canonicalChatId)
+    .first<ForceChannelRow>();
+  return { ok: true, channel: saved! };
+}
+
+/**
+ * Returns all force channels with real per-channel verified join counts and pending join-request counts.
  */
 export async function getChannelsWithCounts(db: D1Database): Promise<ForceChannelRow[]> {
   const { results } = await db
     .prepare(
-      `SELECT fc.*, COALESCE(COUNT(cj.id), 0) AS join_count
+      `SELECT fc.*,
+              COALESCE(SUM(CASE WHEN cj.left_at IS NULL AND cj.id IS NOT NULL THEN 1 ELSE 0 END), 0) AS join_count,
+              COALESCE(SUM(CASE WHEN cj.left_at = -1 THEN 1 ELSE 0 END), 0) AS pending_request_count
        FROM force_channels fc
-       LEFT JOIN channel_joins cj ON cj.chat_id = fc.chat_id AND cj.left_at IS NULL
+       LEFT JOIN channel_joins cj ON cj.chat_id = fc.chat_id
        GROUP BY fc.id
        ORDER BY fc.stage ASC, fc.id ASC`,
     )
@@ -978,9 +1085,25 @@ export async function verifyUserForceChannels(
         )
         .bind(tgId, ch.chat_id, now)
         .run();
-    } else {
-      missing.push(ch);
+      continue;
     }
+
+    // Check if user submitted a pending join request for an approval-required private channel (left_at = -1)
+    const joinRow = await env.DB
+      .prepare('SELECT id, left_at FROM channel_joins WHERE tg_id = ? AND chat_id = ?')
+      .bind(tgId, ch.chat_id)
+      .first<{ id: number; left_at: number | null }>();
+
+    if (joinRow && joinRow.left_at === -1) {
+      continue;
+    }
+
+    // If user previously verified membership (left_at IS NULL) and is now gone, trigger leave penalty immediately
+    if (joinRow && joinRow.left_at === null) {
+      await handleChannelLeavePenalty(env, tgId, ch.chat_id);
+    }
+
+    missing.push(ch);
   }
 
   return { passed: missing.length === 0, missing, disabledCount };
@@ -1063,31 +1186,20 @@ export async function performHardReset(env: Env, adminTgId: number): Promise<voi
   const now = Date.now();
   await env.DB.batch([
     env.DB.prepare('DELETE FROM giftcode_claims'),
+    env.DB.prepare('DELETE FROM giftcodes'),
     env.DB.prepare('DELETE FROM withdrawals'),
+    env.DB.prepare('DELETE FROM rc_stock'),
     env.DB.prepare('DELETE FROM survey_responses'),
     env.DB.prepare('DELETE FROM channel_joins'),
+    env.DB.prepare('DELETE FROM force_channels'),
     env.DB.prepare('DELETE FROM device_bindings'),
     env.DB.prepare('DELETE FROM broadcast_jobs'),
     env.DB.prepare('DELETE FROM audit_logs'),
-    env.DB.prepare(
-      `UPDATE users SET
-         balance = 0,
-         pending_penalty = 0,
-         total_earned = 0,
-         total_withdrawn = 0,
-         refer_count = 0,
-         referrer_id = NULL,
-         device_hash = NULL,
-         device_verified = 0,
-         device_verified_at = NULL,
-         survey_completed = 0,
-         updated_at = ?`,
-    ).bind(now),
-    env.DB.prepare('UPDATE giftcodes SET claimed_count = 0'),
+    env.DB.prepare('DELETE FROM users'),
     env.DB.prepare("DELETE FROM settings WHERE key LIKE 'chat_state:%' OR key LIKE 'bonus_last:%'"),
     env.DB
       .prepare(
-        `INSERT INTO settings (key, value, updated_at) VALUES ('total_funds', '650', ?)
+        `INSERT INTO settings (key, value, updated_at) VALUES ('total_funds', '0', ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
       )
       .bind(now),
@@ -1212,7 +1324,7 @@ export async function runDeepSelfTest(env: Env): Promise<{ ok: boolean; checks: 
     checks.push({
       name: 'RC Stock Inventory',
       ok: count > 0,
-      detail: count > 0 ? `${count} unused codes ready` : 'Add RC codes before approving payouts',
+      detail: count > 0 ? `${count} unused codes ready for instant delivery` : 'Add RC codes in Admin -> RC Stock for instant payouts',
       durationMs: Date.now() - t0,
     });
   } catch (err) {

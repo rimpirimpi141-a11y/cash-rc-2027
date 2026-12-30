@@ -168,7 +168,7 @@ const settings = {
   leave_penalty: 1,
   leave_window_hours: 30,
   device_verify_enabled: true,
-  total_funds: 650,
+  total_funds: 0,
   maintenance_mode: false,
 };
 
@@ -176,6 +176,7 @@ const users = new Map<number, UserRec>();
 const deviceBindings = new Map<string, DeviceBindingRec>();
 const forceChannels: ForceChannelRec[] = [];
 const channelJoins: ChannelJoinRec[] = [];
+const rcStock: Array<{ id: number; code: string; denomination: number; status: 'unused' | 'claimed'; claimed_by: number | null }> = [];
 const withdrawals: WithdrawalRec[] = [];
 const giftcodes = new Map<string, GiftcodeRec>();
 const giftcodeClaims = new Set<string>();
@@ -183,97 +184,17 @@ const surveyResponses = new Map<number, { q1: string; q2: string; q3: string; q4
 const bonusLastClaim = new Map<number, number>();
 const signupBonusGranted = new Set<number>();
 
-let nextChId = 1;
 let nextJoinId = 1;
 let nextWithdrawalId = 1;
 
-function seedPreview() {
-  const memberSeeds: Array<[number, string, string, number, number, number, number]> = [
-    [8838351233, 'cashrc_member', 'Aarav', 14, 24, 10, 4],
-    [701204118, 'arjun_k', 'Arjun', 12, 22, 10, 5],
-    [702819442, 'priya_dev', 'Priya', 10, 20, 10, 4],
-    [703991205, 'rohan_x', 'Rohan', 8, 18, 10, 3],
-    [704112890, 'neha_s', 'Neha', 7, 7, 0, 1],
-  ];
-
-  for (const [tg_id, username, first_name, balance, total_earned, total_withdrawn, refer_count] of memberSeeds) {
-    users.set(tg_id, {
-      tg_id,
-      username,
-      first_name,
-      referrer_id: tg_id === 8838351233 ? null : 8838351233,
-      balance,
-      pending_penalty: 0,
-      total_earned,
-      total_withdrawn,
-      refer_count,
-      device_hash: tg_id === 8838351233 ? null : sha256Hex(`seed-device-${tg_id}`),
-      device_verified: tg_id === 8838351233 ? 0 : 1,
-      device_verified_at: tg_id === 8838351233 ? null : now0 - 86400 * 1000 * 2,
-      survey_completed: tg_id === 8838351233 ? 0 : 1,
-      is_banned: 0,
-      joined_at: now0 - 86400 * 1000 * 5,
-      updated_at: now0,
-    });
-    signupBonusGranted.add(tg_id);
-  }
-
-  forceChannels.push(
-    {
-      id: nextChId++,
-      chat_id: '@cashrc2027_updates',
-      title: 'CASH RC 2027 Official',
-      invite_link: 'https://t.me/cashrc2027_updates',
-      stage: 'app_open',
-      is_active: 1,
-      bot_is_admin: 1,
-      last_checked_at: now0,
-      created_at: now0 - 86400 * 1000 * 7,
-    },
-    {
-      id: nextChId++,
-      chat_id: '@cashrc2027_drops',
-      title: 'Daily Gift Code Drops',
-      invite_link: 'https://t.me/cashrc2027_drops',
-      stage: 'app_open',
-      is_active: 1,
-      bot_is_admin: 1,
-      last_checked_at: now0,
-      created_at: now0 - 86400 * 1000 * 7,
-    },
-  );
-
-  withdrawals.push({
-    id: nextWithdrawalId++,
-    tg_id: 8838351233,
-    gross_amount: 10,
-    fee_amount: 0,
-    net_rc_value: 10,
-    rc_code: 'PLAY-2027-1A8Z-27828',
-    masked_code: '***27828',
-    status: 'approved',
-    created_at: now0 - 86400 * 1000 * 2,
-  });
-
-  giftcodes.set('NEWYEAR2027', {
-    code: 'NEWYEAR2027',
-    reward_amount: 5,
-    max_claims: 100,
-    claimed_count: 14,
-    expires_at: now0 + 86400 * 1000 * 30,
-    is_active: 1,
-  });
-  giftcodes.set('LAUNCH3', {
-    code: 'LAUNCH3',
-    reward_amount: 3,
-    max_claims: 50,
-    claimed_count: 9,
-    expires_at: now0 + 86400 * 1000 * 15,
-    is_active: 1,
-  });
+function maskRcCode(code: string): string {
+  const clean = code.replace(/\s+/g, '');
+  if (clean.length <= 5) return `***${clean}`;
+  return `***${clean.slice(-5)}`;
 }
 
-seedPreview();
+// Clean zero-data preview startup (matches fresh D1 schema with no fake balances or seeded channels)
+void now0;
 
 function getMissingAppOpenChannels(tgId: number): ForceChannelRec[] {
   return forceChannels
@@ -320,6 +241,8 @@ api.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Telegram-Init-Data');
   }
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  res.setHeader('Pragma', 'no-cache');
   if (req.method === 'OPTIONS') {
     res.status(204).end();
     return;
@@ -360,7 +283,7 @@ api.post('/auth/verify', (req: Request, res: Response) => {
   } else {
     const candidate = Number(previewTgId || 8838351233);
     tgId = Number.isSafeInteger(candidate) && candidate > 0 ? candidate : 8838351233;
-    firstName = previewName?.trim() || (tgId === 8838351233 ? 'Aarav' : `Player ${String(tgId).slice(-4)}`);
+    firstName = previewName?.trim() || 'Member';
     username = tgId === 8838351233 ? 'cashrc_member' : `member_${String(tgId).slice(-4)}`;
   }
 
@@ -579,18 +502,26 @@ api.post('/withdraw', (req: AuthedRequest, res: Response) => {
     res.status(400).json({ ok: false, error: 'Complete Device Shield verification first.' });
     return;
   }
-  if (user.balance < settings.min_withdraw || user.balance < settings.withdraw_amount) {
-    res.status(400).json({ ok: false, error: `Minimum withdrawal balance is ₹${settings.withdraw_amount}.` });
+  const required = Math.max(settings.min_withdraw, settings.withdraw_amount);
+  if (user.balance < required) {
+    res.status(400).json({ ok: false, error: `Minimum withdrawal balance is ₹${required}.` });
     return;
   }
-  if (settings.total_funds < settings.net_rc_value) {
+  if (settings.total_funds < settings.withdraw_amount) {
     res.status(400).json({ ok: false, error: 'Live Funds pool is temporarily low.' });
     return;
   }
+  const stock = rcStock.find((s) => s.status === 'unused' && s.denomination === settings.net_rc_value);
+  if (!stock) {
+    res.status(400).json({ ok: false, error: `₹${settings.net_rc_value} Play Store codes are temporarily out of supply.` });
+    return;
+  }
 
+  stock.status = 'claimed';
+  stock.claimed_by = user.tg_id;
   user.balance -= settings.withdraw_amount;
   user.total_withdrawn += settings.withdraw_amount;
-  settings.total_funds = Math.max(0, settings.total_funds - settings.net_rc_value);
+  settings.total_funds = Math.max(0, settings.total_funds - settings.withdraw_amount);
 
   const w: WithdrawalRec = {
     id: nextWithdrawalId++,
@@ -598,13 +529,13 @@ api.post('/withdraw', (req: AuthedRequest, res: Response) => {
     gross_amount: settings.withdraw_amount,
     fee_amount: settings.withdraw_fee,
     net_rc_value: settings.net_rc_value,
-    rc_code: 'PENDING',
-    masked_code: 'PENDING',
-    status: 'pending',
+    rc_code: stock.code,
+    masked_code: maskRcCode(stock.code),
+    status: 'completed',
     created_at: Date.now(),
   };
   withdrawals.push(w);
-  res.json({ ok: true, withdrawal: w, newBalance: user.balance, totalFunds: settings.total_funds });
+  res.json({ ok: true, withdrawal: w, newBalance: user.balance, remainingFunds: settings.total_funds });
 });
 
 api.post('/giftcode/redeem', (req: AuthedRequest, res: Response) => {

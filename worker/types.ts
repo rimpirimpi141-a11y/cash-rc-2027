@@ -112,6 +112,7 @@ export interface ForceChannelRow {
   last_checked_at: number | null;
   created_at: number;
   join_count?: number;
+  pending_request_count?: number;
 }
 
 export interface ChannelJoinRow {

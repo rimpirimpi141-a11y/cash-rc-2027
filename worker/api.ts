@@ -2,13 +2,13 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { isSafeExternalUrl, sha256Hex, verifyTelegramInitData } from './crypto';
 import {
-  approvePendingWithdrawal,
   checkBotAdminInChannel,
   claimDailyBonus,
   creditVerifiedSignupAndReferral,
   ensureRuntimeSanity,
   getBonusStatus,
   getChannelsWithCounts,
+  getRcStockSummary,
   getRecentAuditLogs,
   getSettings,
   getUser,
@@ -16,9 +16,9 @@ import {
   logAudit,
   performHardReset,
   processBroadcastQueueTick,
+  processInstantStockWithdrawal,
   redeemGiftcode,
-  rejectPendingWithdrawal,
-  requestWithdrawalToQueue,
+  resolveAndSaveForceChannel,
   runDeepSelfTest,
   setSetting,
   upsertUserProfile,
@@ -63,6 +63,13 @@ export function createApiRouter(): Hono<{ Bindings: Env; Variables: Variables }>
       credentials: true,
     }),
   );
+
+  // Strict no-cache headers so Bot <-> Mini App balance and state stay synced instantly
+  api.use('*', async (c, next) => {
+    await next();
+    c.header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    c.header('Pragma', 'no-cache');
+  });
 
   api.get('/health', async (c) => {
     const sanity = await ensureRuntimeSanity(c.env.DB);
@@ -281,7 +288,7 @@ export function createApiRouter(): Hono<{ Bindings: Env; Variables: Variables }>
     const tgId = c.get('tgId');
     const gate = await verifyUserForceChannels(c.env, tgId, 'app_open');
     if (!gate.passed) return c.json({ ok: false, error: 'Complete required channel joins first' }, 403);
-    const res = await requestWithdrawalToQueue(c.env, tgId);
+    const res = await processInstantStockWithdrawal(c.env, tgId, { sendBotReceipt: true });
     if (!res.ok) return c.json(res, 400);
     return c.json(res);
   });
@@ -344,31 +351,40 @@ export function createApiRouter(): Hono<{ Bindings: Env; Variables: Variables }>
 
   api.get('/admin/overview', async (c) => {
     const settings = await getSettings(c.env.DB);
+    const stock = await getRcStockSummary(c.env.DB);
     const metrics = await c.env.DB
       .prepare(
         `SELECT
           (SELECT COUNT(*) FROM users) AS total_users,
           (SELECT COUNT(*) FROM users WHERE device_verified = 1) AS verified_users,
           (SELECT COUNT(*) FROM users WHERE is_banned = 1) AS banned_users,
-          (SELECT COUNT(*) FROM rc_stock WHERE status = 'unused') AS stock_unused,
-          (SELECT COUNT(*) FROM withdrawals WHERE status = 'pending') AS pending_withdrawals,
-          (SELECT COUNT(*) FROM withdrawals WHERE status = 'approved') AS approved_withdrawals,
+          (SELECT COUNT(*) FROM withdrawals WHERE status IN ('completed', 'approved')) AS completed_withdrawals,
           (SELECT COUNT(*) FROM device_bindings WHERE flagged = 1) AS flagged_devices`,
       )
       .first();
-    return c.json({ ok: true, settings, metrics });
+    return c.json({ ok: true, settings, metrics, stock });
   });
 
-  api.post('/admin/withdrawals/:id/approve', async (c) => {
-    const res = await approvePendingWithdrawal(c.env, Number(c.req.param('id')), c.get('tgId'));
-    if (!res.ok) return c.json(res, 400);
-    return c.json(res);
+  api.get('/admin/stock', async (c) => {
+    return c.json({ ok: true, stock: await getRcStockSummary(c.env.DB) });
   });
 
-  api.post('/admin/withdrawals/:id/reject', async (c) => {
-    const res = await rejectPendingWithdrawal(c.env, Number(c.req.param('id')), c.get('tgId'));
-    if (!res.ok) return c.json(res, 400);
-    return c.json(res);
+  api.post('/admin/stock', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { codes?: string[]; denomination?: number };
+    const settings = await getSettings(c.env.DB);
+    const denom = Math.max(1, Math.floor(Number(body.denomination || settings.net_rc_value || 10)));
+    const rawCodes = Array.isArray(body.codes) ? body.codes : [];
+    let inserted = 0;
+    for (const raw of rawCodes) {
+      const code = String(raw || '').trim();
+      if (code.length < 6) continue;
+      const r = await c.env.DB
+        .prepare("INSERT OR IGNORE INTO rc_stock (code, denomination, status) VALUES (?, ?, 'unused')")
+        .bind(code, denom)
+        .run();
+      if ((r.meta.changes ?? 0) > 0) inserted++;
+    }
+    return c.json({ ok: true, inserted, stock: await getRcStockSummary(c.env.DB) });
   });
 
   api.get('/admin/channels', async (c) => {
@@ -377,24 +393,20 @@ export function createApiRouter(): Hono<{ Bindings: Env; Variables: Variables }>
 
   api.post('/admin/channels', async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as {
-      chat_id?: string; title?: string; invite_link?: string; stage?: ForceChannelStage;
+      input?: string;
+      chat_id?: string;
+      title?: string;
+      invite_link?: string;
+      stage?: ForceChannelStage;
     };
-    const chat_id = (body.chat_id || '').trim();
-    const title = (body.title || '').trim();
-    const invite_link = (body.invite_link || '').trim();
     const stage: ForceChannelStage = body.stage === 'app_open' ? 'app_open' : 'bot_start';
-    if (!chat_id || !title || !isSafeExternalUrl(invite_link)) {
-      return c.json({ ok: false, error: 'Invalid channel details' }, 400);
-    }
-    await c.env.DB
-      .prepare(
-        `INSERT INTO force_channels (chat_id, title, invite_link, stage, is_active, bot_is_admin, created_at)
-         VALUES (?, ?, ?, ?, 1, 1, ?)
-         ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title, invite_link=excluded.invite_link, stage=excluded.stage, is_active=1`,
-      )
-      .bind(chat_id, title, invite_link, stage, Date.now())
-      .run();
-    return c.json({ ok: true, channels: await getChannelsWithCounts(c.env.DB) });
+    const raw = (body.input || body.chat_id || '').trim();
+    const res = await resolveAndSaveForceChannel(c.env, raw, stage, {
+      inviteLinkOverride: body.invite_link && isSafeExternalUrl(body.invite_link) ? body.invite_link : undefined,
+      titleOverride: body.title,
+    });
+    if (!res.ok) return c.json(res, 400);
+    return c.json({ ok: true, channel: res.channel, channels: await getChannelsWithCounts(c.env.DB) });
   });
 
   api.post('/admin/channels/sync', async (c) => {

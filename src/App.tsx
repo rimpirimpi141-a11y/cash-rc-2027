@@ -45,7 +45,7 @@ const DEFAULT_CONFIG: AppConfig = {
   leave_penalty: 1,
   leave_window_hours: 30,
   device_verify_enabled: true,
-  total_funds: 650,
+  total_funds: 0,
   maintenance_mode: false,
   bot_handle: '@cashrc2027app',
 };
@@ -63,7 +63,7 @@ export function App() {
   const [initLoading, setInitLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState(false);
   const [isPreviewMode, setIsPreviewMode] = useState(false);
-  const [previewTgId, setPreviewTgId] = useState(8838351233);
+  const [previewTgId] = useState(8838351233);
   const [activeTab, setActiveTab] = useState<AppTab>('home');
 
   const [user, setUser] = useState<UserProfile | null>(null);
@@ -171,6 +171,31 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Instant Bot <-> Mini App sync whenever the user returns to the Mini App or focuses the tab
+  useEffect(() => {
+    const syncNow = () => {
+      if (document.visibilityState === 'visible' && !initLoading) {
+        loadWorkspace().catch(() => undefined);
+      }
+    };
+    window.addEventListener('focus', syncNow);
+    document.addEventListener('visibilitychange', syncNow);
+    return () => {
+      window.removeEventListener('focus', syncNow);
+      document.removeEventListener('visibilitychange', syncNow);
+    };
+  }, [initLoading, loadWorkspace]);
+
+  const handleSelectTab = useCallback(
+    (tab: AppTab) => {
+      setActiveTab(tab);
+      if (!initLoading) {
+        loadWorkspace().catch(() => undefined);
+      }
+    },
+    [initLoading, loadWorkspace],
+  );
+
   const handleJoinPreviewChannel = async (chatId: string) => {
     setActionLoading(true);
     try {
@@ -243,18 +268,7 @@ export function App() {
       showToast('Device Shield verified!');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Device verification failed', 'error');
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleSwitchPreviewUser = async (tgId: number) => {
-    setPreviewTgId(tgId);
-    setActionLoading(true);
-    try {
-      await authenticate({ withFingerprint: false, overridePreviewId: tgId });
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Switch failed', 'error');
+      throw err;
     } finally {
       setActionLoading(false);
     }
@@ -286,8 +300,11 @@ export function App() {
 
   const handleWithdraw = async () => {
     try {
-      await apiRequest('/api/withdraw', { method: 'POST' });
-      showToast(`₹${config.withdraw_amount || 10} withdrawal added to review queue!`);
+      const res = await apiRequest<{ ok: boolean; withdrawal?: WithdrawalRecord; remainingFunds?: number }>(
+        '/api/withdraw',
+        { method: 'POST' },
+      );
+      showToast(`Instant ₹${res.withdrawal?.gross_amount ?? config.withdraw_amount ?? 10} code delivered!`);
       await loadWorkspace();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Withdrawal failed', 'error');
@@ -330,13 +347,11 @@ export function App() {
         <StrictGate
           gate={gate}
           isPreviewMode={isPreviewMode}
-          previewTgId={previewTgId}
           loading={actionLoading}
           onJoinPreviewChannel={handleJoinPreviewChannel}
           onConfirmAllPreview={handleConfirmAllPreview}
           onVerifyChannels={handleVerifyChannels}
           onVerifyDevice={handleVerifyDevice}
-          onSwitchPreviewUser={handleSwitchPreviewUser}
         />
         {toast && (
           <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl text-sm font-semibold shadow-lg text-white bg-slate-900">
@@ -371,7 +386,7 @@ export function App() {
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
           <button
             type="button"
-            onClick={() => setActiveTab('home')}
+            onClick={() => handleSelectTab('home')}
             className="flex items-center gap-2.5 shrink-0"
           >
             <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-500 to-blue-600 text-white shadow-sm">
@@ -390,7 +405,7 @@ export function App() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => handleSelectTab(item.id)}
                   className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-3.5 text-sm font-semibold whitespace-nowrap transition ${
                     active
                       ? 'bg-emerald-50 text-emerald-700'
@@ -406,7 +421,7 @@ export function App() {
 
           <button
             type="button"
-            onClick={() => setActiveTab('withdraw')}
+            onClick={() => handleSelectTab('withdraw')}
             className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 font-mono text-sm font-bold text-white tabular-nums shadow-sm transition hover:bg-emerald-700"
           >
             <Wallet className="h-4 w-4" />
@@ -424,7 +439,7 @@ export function App() {
             bonus={bonus}
             survey={survey}
             onSubmitSurvey={handleSubmitSurvey}
-            onNavigate={setActiveTab}
+            onNavigate={handleSelectTab}
           />
         )}
 
@@ -503,7 +518,7 @@ export function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => handleSelectTab(item.id)}
                 className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition ${
                   active ? 'text-emerald-700' : 'text-slate-500'
                 }`}
