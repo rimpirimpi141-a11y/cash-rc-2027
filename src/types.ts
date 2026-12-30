@@ -10,21 +10,30 @@ export interface DeviceSignals {
 
 export interface DeviceGateStatus {
   ok: boolean;
-  channels_passed: boolean;
-  already_verified: boolean;
-  device_epoch: number;
-  bot_handle: string;
-  first_name: string;
-  preview_mode?: boolean;
+  status?: 'missing_init_data' | 'missing_bot_token' | 'invalid_init_data' | 'banned' | string;
+  channels_passed?: boolean;
+  already_verified?: boolean;
+  device_epoch?: number;
+  bot_handle?: string;
+  bot_link?: string;
+  first_name?: string;
   error?: string;
 }
 
 export interface DeviceVerifyResponse {
   ok: boolean;
-  status?: 'verified' | 'duplicate' | 'flagged' | 'channels_missing' | string;
+  status?:
+    | 'verified'
+    | 'duplicate'
+    | 'flagged'
+    | 'channels_missing'
+    | 'missing_init_data'
+    | 'missing_bot_token'
+    | 'invalid_init_data'
+    | string;
   masked_device?: string;
   device_epoch?: number;
   bot_handle?: string;
-  preview_mode?: boolean;
+  bot_link?: string;
   error?: string;
 }

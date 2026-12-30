@@ -16,6 +16,8 @@ import {
 import {
   BOT_HANDLE,
   getAllowedOrigins,
+  getBotDeepLink,
+  getBotUsername,
   getMiniAppUrl,
   type Env,
 } from './types';
@@ -55,6 +57,11 @@ function evaluateDeviceRisk(
   return undefined;
 }
 
+function extractInitData(c: { req: { header: (name: string) => string | undefined } }, bodyInitData?: string): string {
+  const raw = (bodyInitData || c.req.header('X-Telegram-Init-Data') || '').trim();
+  return raw.replace(/^[?#]+/, '');
+}
+
 /**
  * STRICTLY DEVICE-VERIFICATION-ONLY Mini App API.
  * All wallet, payout, bonus, gift code, survey, and Admin endpoints have been removed
@@ -91,10 +98,14 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
 
   api.get('/health', async (c) => {
     const sanity = await ensureRuntimeSanity(c.env.DB);
+    const botLink = getBotDeepLink(c.env);
     return c.json({
       ok: sanity.ok,
       mode: 'device-verification-only',
       bot_handle: BOT_HANDLE,
+      bot_username: getBotUsername(c.env),
+      bot_link: botLink,
+      referral_base: `${botLink}?start=ref_`,
       mini_app_url: getMiniAppUrl(c.env),
     });
   });
@@ -104,11 +115,48 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
    * Does NOT credit money or expose wallet/stock/admin data.
    */
   api.post('/device/status', async (c) => {
+    const botLink = getBotDeepLink(c.env);
     const body = (await c.req.json().catch(() => ({}))) as { initData?: string };
-    const initData = body.initData || c.req.header('X-Telegram-Init-Data') || '';
+    const initData = extractInitData(c, body.initData);
+
+    if (!initData) {
+      return c.json(
+        {
+          ok: false,
+          status: 'missing_init_data',
+          bot_handle: BOT_HANDLE,
+          bot_link: botLink,
+          error: `Open this verification gate from ${BOT_HANDLE} in Telegram.`,
+        },
+        401,
+      );
+    }
+
+    if (!c.env.BOT_TOKEN || !c.env.BOT_TOKEN.trim()) {
+      return c.json(
+        {
+          ok: false,
+          status: 'missing_bot_token',
+          bot_handle: BOT_HANDLE,
+          bot_link: botLink,
+          error: 'Verification service is missing BOT_TOKEN in Cloudflare settings.',
+        },
+        503,
+      );
+    }
+
     const verified = await verifyTelegramInitData(initData, c.env.BOT_TOKEN);
     if (!verified.ok || !verified.user) {
-      return c.json({ ok: false, error: verified.error || 'Open this verification gate from @cashrc2027app in Telegram.' }, 401);
+      return c.json(
+        {
+          ok: false,
+          status: 'invalid_init_data',
+          bot_handle: BOT_HANDLE,
+          bot_link: botLink,
+          error: verified.error || 'Telegram session could not be verified. Reopen from the bot.',
+        },
+        401,
+      );
     }
 
     await ensureRuntimeSanity(c.env.DB);
@@ -121,7 +169,10 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
     if (isNew) await logNewUserJoined(c.env, user);
 
     if (user.is_banned) {
-      return c.json({ ok: false, error: 'Account is suspended.' }, 403);
+      return c.json(
+        { ok: false, status: 'banned', bot_handle: BOT_HANDLE, bot_link: botLink, error: 'Account is suspended.' },
+        403,
+      );
     }
 
     const botGate = await verifyUserForceChannels(c.env, user.tg_id, 'bot_start');
@@ -137,6 +188,7 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
       already_verified: alreadyVerified,
       device_epoch: settings.device_epoch,
       bot_handle: BOT_HANDLE,
+      bot_link: botLink,
       first_name: user.first_name || 'Member',
     });
   });
@@ -147,17 +199,57 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
    * and unlock the main bot menu while deleting the temporary Verify Device button.
    */
   api.post('/device/verify', async (c) => {
+    const botLink = getBotDeepLink(c.env);
     const body = (await c.req.json().catch(() => ({}))) as { initData?: string } & DeviceSignals;
-    const initData = body.initData || c.req.header('X-Telegram-Init-Data') || '';
+    const initData = extractInitData(c, body.initData);
+
+    if (!initData) {
+      return c.json(
+        {
+          ok: false,
+          status: 'missing_init_data',
+          bot_handle: BOT_HANDLE,
+          bot_link: botLink,
+          error: `Open this verification gate from ${BOT_HANDLE} in Telegram.`,
+        },
+        401,
+      );
+    }
+
+    if (!c.env.BOT_TOKEN || !c.env.BOT_TOKEN.trim()) {
+      return c.json(
+        {
+          ok: false,
+          status: 'missing_bot_token',
+          bot_handle: BOT_HANDLE,
+          bot_link: botLink,
+          error: 'Verification service is missing BOT_TOKEN in Cloudflare settings.',
+        },
+        503,
+      );
+    }
+
     const verified = await verifyTelegramInitData(initData, c.env.BOT_TOKEN);
     if (!verified.ok || !verified.user) {
-      return c.json({ ok: false, error: verified.error || 'Invalid Telegram authentication.' }, 401);
+      return c.json(
+        {
+          ok: false,
+          status: 'invalid_init_data',
+          bot_handle: BOT_HANDLE,
+          bot_link: botLink,
+          error: verified.error || 'Invalid Telegram authentication.',
+        },
+        401,
+      );
     }
 
     await ensureRuntimeSanity(c.env.DB);
     const user = await getUser(c.env.DB, verified.user.id);
     if (!user || user.is_banned) {
-      return c.json({ ok: false, error: 'Start the bot with /start first.' }, 403);
+      return c.json(
+        { ok: false, status: 'not_registered', bot_handle: BOT_HANDLE, bot_link: botLink, error: 'Start the bot with /start first.' },
+        403,
+      );
     }
 
     const botGate = await verifyUserForceChannels(c.env, user.tg_id, 'bot_start');
@@ -167,6 +259,8 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
         {
           ok: false,
           status: 'channels_missing',
+          bot_handle: BOT_HANDLE,
+          bot_link: botLink,
           error: 'Please return to the bot and join all required channels before verifying your device.',
         },
         403,
@@ -197,6 +291,8 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
         {
           ok: false,
           status: result.status,
+          bot_handle: BOT_HANDLE,
+          bot_link: botLink,
           masked_device: result.maskedId || maskDeviceHash(saltedDeviceHash),
           error: result.error || 'Device verification blocked.',
         },
@@ -213,6 +309,7 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
       masked_device: result.maskedId,
       device_epoch: result.epoch,
       bot_handle: BOT_HANDLE,
+      bot_link: botLink,
     });
   });
 
@@ -221,7 +318,9 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
     c.json(
       {
         ok: false,
-        error: 'This Mini App is strictly a one-time Device Verification gate. Use @cashrc2027app in Telegram for all actions.',
+        bot_handle: BOT_HANDLE,
+        bot_link: getBotDeepLink(c.env),
+        error: `This Mini App is strictly a one-time Device Verification gate. Use ${BOT_HANDLE} in Telegram for all actions.`,
       },
       403,
     ),

@@ -22,12 +22,13 @@ import {
   computeDisplayHashPreview,
   getTelegramInitData,
   initTelegramWebApp,
+  waitForTelegramContext,
 } from './lib/api';
 import type { DeviceGateStatus, DeviceVerifyResponse } from './types';
 
 type GateView =
   | 'initializing'
-  | 'preview_ready'
+  | 'outside_telegram'
   | 'channels_missing'
   | 'already_verified'
   | 'verifying'
@@ -75,11 +76,12 @@ export function App() {
   const [firstName, setFirstName] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [blockedTitle, setBlockedTitle] = useState<string>('Verification Blocked');
-  const [previewMode, setPreviewMode] = useState(false);
+  const [botReturnUrl, setBotReturnUrl] = useState<string>(BOT_LINK);
   const [closingHint, setClosingHint] = useState(false);
 
   const startedRef = useRef(false);
   const runningVerifyRef = useRef(false);
+  const initDataRef = useRef<string>('');
   const closeTimerRef = useRef<number | null>(null);
 
   const scheduleAutoClose = useCallback(() => {
@@ -94,115 +96,174 @@ export function App() {
     setSteps((prev) => prev.map((s) => (s.id === id ? { ...s, status } : s)));
   }, []);
 
-  const runVerification = useCallback(async () => {
-    if (runningVerifyRef.current) return;
-    runningVerifyRef.current = true;
-    setView('verifying');
-    setErrorMessage('');
-    setSteps(INITIAL_STEPS.map((s) => ({ ...s, status: 'pending' })));
-    setProgress(12);
+  const runVerification = useCallback(
+    async (verifiedInitData?: string) => {
+      if (runningVerifyRef.current) return;
+      const activeInitData = (verifiedInitData || initDataRef.current || getTelegramInitData()).trim();
+      if (!activeInitData) {
+        setView('outside_telegram');
+        return;
+      }
 
-    const signals = collectDeviceSignals();
-    const preview = await computeDisplayHashPreview(signals.fingerprint);
-    setMaskedHash(preview);
+      runningVerifyRef.current = true;
+      setView('verifying');
+      setErrorMessage('');
+      setSteps(INITIAL_STEPS.map((s) => ({ ...s, status: 'pending' })));
+      setProgress(12);
 
-    // Kick off backend verification while the 4 animated checks step through smoothly
-    const verifyPromise = apiRequest<DeviceVerifyResponse>('/api/device/verify', {
-      method: 'POST',
-      body: JSON.stringify({
-        initData: getTelegramInitData(),
-        ...signals,
-      }),
-    }).catch(() => ({
-      ok: false,
-      status: 0,
-      data: { ok: false, error: 'Network error while verifying device. Please retry.' } as DeviceVerifyResponse,
-    }));
+      const signals = collectDeviceSignals();
+      const preview = await computeDisplayHashPreview(signals.fingerprint);
+      setMaskedHash(preview);
 
-    updateStep('hash', 'running');
-    await wait(380);
-    updateStep('hash', 'done');
-    setProgress(34);
+      const verifyPromise = apiRequest<DeviceVerifyResponse>(
+        '/api/device/verify',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            initData: activeInitData,
+            ...signals,
+          }),
+        },
+        activeInitData,
+      ).catch(() => ({
+        ok: false,
+        status: 0,
+        data: {
+          ok: false,
+          error: 'Network error while verifying device. Please retry.',
+        } as DeviceVerifyResponse,
+      }));
 
-    updateStep('vpn', 'running');
-    await wait(420);
-    updateStep('vpn', 'done');
-    setProgress(58);
+      updateStep('hash', 'running');
+      await wait(380);
+      updateStep('hash', 'done');
+      setProgress(34);
 
-    updateStep('emulator', 'running');
-    await wait(440);
-    updateStep('emulator', signals.emulatorHint || signals.webdriver ? 'failed' : 'done');
-    setProgress(80);
+      updateStep('vpn', 'running');
+      await wait(420);
+      updateStep('vpn', 'done');
+      setProgress(58);
 
-    updateStep('hardware', 'running');
-    const result = await verifyPromise;
-    await wait(320);
+      updateStep('emulator', 'running');
+      await wait(440);
+      updateStep('emulator', signals.emulatorHint || signals.webdriver ? 'failed' : 'done');
+      setProgress(80);
 
-    if (result.data.masked_device) {
-      setMaskedHash(result.data.masked_device);
-    }
+      updateStep('hardware', 'running');
+      const result = await verifyPromise;
+      await wait(320);
 
-    if (result.ok && result.data.ok) {
-      setSteps((prev) => prev.map((s) => ({ ...s, status: 'done' })));
+      if (result.data.bot_link) setBotReturnUrl(result.data.bot_link);
+      if (result.data.masked_device) setMaskedHash(result.data.masked_device);
+
+      if (result.ok && result.data.ok) {
+        setSteps((prev) => prev.map((s) => ({ ...s, status: 'done' })));
+        setProgress(100);
+        if (typeof result.data.device_epoch === 'number') setEpoch(result.data.device_epoch);
+        setView('verified');
+        runningVerifyRef.current = false;
+        scheduleAutoClose();
+        return;
+      }
+
       setProgress(100);
-      if (typeof result.data.device_epoch === 'number') setEpoch(result.data.device_epoch);
-      if (result.data.preview_mode) setPreviewMode(true);
-      setView('verified');
-      runningVerifyRef.current = false;
-      scheduleAutoClose();
-      return;
-    }
+      const status = result.data.status;
+      if (status === 'missing_init_data') {
+        setView('outside_telegram');
+        runningVerifyRef.current = false;
+        return;
+      }
 
-    // Handle blocked / flagged / missing channel states cleanly
-    setProgress(100);
-    const status = result.data.status;
-    if (status === 'channels_missing') {
-      setView('channels_missing');
-      setErrorMessage(
-        result.data.error || `Please return to ${BOT_HANDLE} and join all required channels first.`,
+      if (status === 'channels_missing') {
+        setView('channels_missing');
+        setErrorMessage(
+          result.data.error || `Please return to ${BOT_HANDLE} and join all required channels first.`,
+        );
+        runningVerifyRef.current = false;
+        return;
+      }
+
+      updateStep('hardware', 'failed');
+      setBlockedTitle(
+        status === 'duplicate'
+          ? 'Duplicate Device Detected'
+          : status === 'flagged'
+            ? 'Device Integrity Flagged'
+            : status === 'missing_bot_token'
+              ? 'Server Configuration Required'
+              : status === 'invalid_init_data'
+                ? 'Session Verification Failed'
+                : 'Verification Failed',
       );
+      setErrorMessage(
+        result.data.error || 'This device could not pass security verification.',
+      );
+      setView('blocked');
       runningVerifyRef.current = false;
-      return;
-    }
-
-    updateStep('hardware', 'failed');
-    setBlockedTitle(
-      status === 'duplicate'
-        ? 'Duplicate Device Detected'
-        : status === 'flagged'
-          ? 'Device Integrity Flagged'
-          : 'Verification Failed',
-    );
-    setErrorMessage(
-      result.data.error || 'This device could not pass security verification.',
-    );
-    setView('blocked');
-    runningVerifyRef.current = false;
-  }, [scheduleAutoClose, updateStep]);
+    },
+    [scheduleAutoClose, updateStep],
+  );
 
   const checkGateStatus = useCallback(async () => {
     setView('initializing');
     setErrorMessage('');
     setClosingHint(false);
 
+    // Wait briefly for Telegram WebApp SDK to inject initData before deciding
+    const tgCtx = await waitForTelegramContext(1500);
+    if (tgCtx.sdkLoaded) {
+      initTelegramWebApp();
+    }
+
+    // Strict browser gate: external browsers (no WebApp platform / empty initData) are always blocked
+    if (!tgCtx.insideTelegram || !tgCtx.initData) {
+      setView('outside_telegram');
+      return;
+    }
+
+    initDataRef.current = tgCtx.initData;
+    if (tgCtx.unsafeFirstName) {
+      setFirstName(tgCtx.unsafeFirstName);
+    }
+
     try {
-      const res = await apiRequest<DeviceGateStatus>('/api/device/status', {
-        method: 'POST',
-        body: JSON.stringify({ initData: getTelegramInitData() }),
-      });
+      const res = await apiRequest<DeviceGateStatus>(
+        '/api/device/status',
+        {
+          method: 'POST',
+          body: JSON.stringify({ initData: tgCtx.initData }),
+        },
+        tgCtx.initData,
+      );
+
+      if (res.data.bot_link) {
+        setBotReturnUrl(res.data.bot_link);
+      }
 
       if (!res.ok || !res.data.ok) {
-        setBlockedTitle('Open Inside Telegram');
+        const status = res.data.status;
+        if (status === 'missing_init_data') {
+          setView('outside_telegram');
+          return;
+        }
+        setBlockedTitle(
+          status === 'missing_bot_token'
+            ? 'Server Configuration Required'
+            : status === 'invalid_init_data'
+              ? 'Session Verification Failed'
+              : status === 'banned'
+                ? 'Account Suspended'
+                : 'Verification Unavailable',
+        );
         setErrorMessage(
-          res.data.error || `Launch this one-time verification gate from ${BOT_HANDLE} in Telegram.`,
+          res.data.error || `Please reopen this verification gate from ${BOT_HANDLE} in Telegram.`,
         );
         setView('blocked');
         return;
       }
 
       setEpoch(res.data.device_epoch || 1);
-      setFirstName(res.data.first_name || '');
-      setPreviewMode(Boolean(res.data.preview_mode));
+      if (res.data.first_name) setFirstName(res.data.first_name);
 
       if (!res.data.channels_passed) {
         setView('channels_missing');
@@ -216,12 +277,7 @@ export function App() {
         return;
       }
 
-      if (res.data.preview_mode) {
-        setView('preview_ready');
-        return;
-      }
-
-      void runVerification();
+      void runVerification(tgCtx.initData);
     } catch {
       setBlockedTitle('Connection Unavailable');
       setErrorMessage('Could not reach the verification service. Please try again in a moment.');
@@ -232,7 +288,6 @@ export function App() {
   useEffect(() => {
     if (startedRef.current) return;
     startedRef.current = true;
-    initTelegramWebApp();
     void checkGateStatus();
     return () => {
       if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
@@ -242,12 +297,13 @@ export function App() {
   const handleReturnToBot = () => {
     const closed = closeTelegramWebApp();
     if (!closed) {
-      window.location.href = BOT_LINK;
+      window.location.href = botReturnUrl || BOT_LINK;
     }
   };
 
   const isSuccess = view === 'verified' || view === 'already_verified';
-  const isBlocked = view === 'blocked';
+  const isErrorState =
+    view === 'blocked' || view === 'channels_missing' || view === 'outside_telegram';
   const isScanning = view === 'initializing' || view === 'verifying';
 
   return (
@@ -269,56 +325,52 @@ export function App() {
         {/* Concentric Animated Shield Ring */}
         <div className="flex justify-center my-6">
           <div className="relative h-32 w-32 flex items-center justify-center">
-            {/* Soft outer pulse halo */}
             <div
               className={`absolute inset-0 rounded-full animate-pulse-halo ${
                 isSuccess
                   ? 'bg-emerald-200/70'
-                  : isBlocked || view === 'channels_missing'
+                  : isErrorState
                     ? 'bg-rose-200/70'
                     : 'bg-blue-200/70'
               }`}
             />
 
-            {/* Outer spinning radar ring */}
             <div
               className={`absolute inset-1 rounded-full border-2 border-transparent ${
                 isScanning ? 'animate-radar' : ''
               } ${
                 isSuccess
                   ? 'border-t-emerald-500 border-r-emerald-300 border-b-emerald-500 border-l-emerald-300'
-                  : isBlocked || view === 'channels_missing'
+                  : isErrorState
                     ? 'border-t-rose-500 border-r-rose-300 border-b-rose-500 border-l-rose-300'
                     : 'border-t-emerald-500 border-r-blue-500 border-b-transparent border-l-blue-300'
               }`}
             />
 
-            {/* Inner counter-spinning dashed ring */}
             <div
               className={`absolute inset-4 rounded-full border border-dashed ${
                 isScanning ? 'animate-radar-reverse' : ''
               } ${
                 isSuccess
                   ? 'border-emerald-300'
-                  : isBlocked || view === 'channels_missing'
+                  : isErrorState
                     ? 'border-rose-300'
                     : 'border-slate-300'
               }`}
             />
 
-            {/* Center icon disc */}
             <div
               className={`relative h-16 w-16 rounded-2xl flex items-center justify-center shadow-sm border ${
                 isSuccess
                   ? 'bg-emerald-50 border-emerald-200 text-emerald-600'
-                  : isBlocked || view === 'channels_missing'
+                  : isErrorState
                     ? 'bg-rose-50 border-rose-200 text-rose-600'
                     : 'bg-white border-slate-200 text-blue-600'
               }`}
             >
               {isSuccess ? (
                 <ShieldCheck className="h-8 w-8" />
-              ) : isBlocked || view === 'channels_missing' ? (
+              ) : isErrorState ? (
                 <ShieldAlert className="h-8 w-8" />
               ) : (
                 <Shield className="h-8 w-8" />
@@ -334,29 +386,29 @@ export function App() {
               Validating Telegram Session
             </h2>
             <p className="text-sm text-slate-500">
-              Confirming authentication and channel membership before scanning this device.
+              Waiting for Telegram WebApp authentication and checking channel membership.
             </p>
           </div>
         )}
 
-        {view === 'preview_ready' && (
-          <div className="space-y-4">
-            <div className="text-center space-y-1.5">
+        {view === 'outside_telegram' && (
+          <div className="space-y-4 text-center">
+            <div className="space-y-1.5">
               <h2 className="font-display text-lg font-semibold text-slate-900">
-                Ready to Verify Device
+                Open Inside Telegram
               </h2>
               <p className="text-sm text-slate-500">
-                Browser preview mode is active. Run the one-time Device Shield scan to test the gate sequence.
+                This one-time verification gate can only run inside Telegram. Launch it from{' '}
+                <strong className="text-slate-700">{BOT_HANDLE}</strong> after joining the required channels.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => void runVerification()}
-              className="w-full py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white text-sm font-semibold transition flex items-center justify-center gap-2 cursor-pointer"
+            <a
+              href={botReturnUrl || BOT_LINK}
+              className="w-full py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white text-sm font-semibold transition flex items-center justify-center gap-2"
             >
-              <Shield className="h-4 w-4" />
-              Start Device Verification
-            </button>
+              Open {BOT_HANDLE}
+              <ArrowUpRight className="h-4 w-4" />
+            </a>
           </div>
         )}
 
@@ -372,7 +424,6 @@ export function App() {
               </div>
             </div>
 
-            {/* Progress bar */}
             <div className="w-full h-2 rounded-full bg-slate-100 overflow-hidden border border-slate-200/80">
               <div
                 className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-blue-600 transition-all duration-300 ease-out"
@@ -380,7 +431,6 @@ export function App() {
               />
             </div>
 
-            {/* 4 Check Steps */}
             <ul className="space-y-2.5 pt-1">
               {steps.map((step) => (
                 <li
@@ -501,22 +551,30 @@ export function App() {
                 <span className="font-semibold">{maskedHash}</span>
               </div>
             )}
-            <button
-              type="button"
-              onClick={handleReturnToBot}
-              className="w-full py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white text-sm font-semibold transition flex items-center justify-center gap-2 cursor-pointer"
-            >
-              Return to {BOT_HANDLE}
-              <ArrowUpRight className="h-4 w-4" />
-            </button>
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={handleReturnToBot}
+                className="w-full py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white text-sm font-semibold transition flex items-center justify-center gap-2 cursor-pointer"
+              >
+                Return to {BOT_HANDLE}
+                <ArrowUpRight className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void checkGateStatus()}
+                className="w-full py-2.5 px-4 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-sm font-medium transition flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <RefreshCw className="h-4 w-4" />
+                Retry Verification
+              </button>
+            </div>
           </div>
         )}
 
         {/* Minimal footer note */}
         <p className="mt-6 pt-4 border-t border-slate-100 text-center text-[11px] text-slate-400">
-          {previewMode
-            ? 'Preview session active — no account balances or payouts are accessible here.'
-            : 'No wallet, payout, or admin controls exist in this verification gate.'}
+          No wallet, payout, or admin controls exist in this verification gate.
         </p>
       </div>
     </main>

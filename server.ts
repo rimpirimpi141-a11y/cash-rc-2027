@@ -10,10 +10,30 @@ dotenv.config();
 const PORT = Number(process.env.PORT || 3000);
 const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
 const BOT_HANDLE = '@cashrc2027app';
+const REFERRAL_BOT_USERNAME = 'CashRC2027Bot';
 const DEFAULT_MINI_APP_URL = 'https://cashrc2027.ai.studio';
 const MINI_APP_URL = (process.env.MINI_APP_URL || process.env.TMA_URL || DEFAULT_MINI_APP_URL)
   .trim()
   .replace(/\/+$/, '');
+
+function getBotUsername(): string {
+  const cleaned = (process.env.BOT_USERNAME || '')
+    .trim()
+    .replace(/^https?:\/\/(t\.me|telegram\.me)\//i, '')
+    .replace(/^@/, '')
+    .replace(/[/?#].*$/, '')
+    .trim();
+  if (
+    cleaned &&
+    /^[a-zA-Z0-9_]{5,32}$/.test(cleaned) &&
+    cleaned.toLowerCase() !== 'cashrc2027app'
+  ) {
+    return cleaned;
+  }
+  return REFERRAL_BOT_USERNAME;
+}
+
+const BOT_LINK = `https://t.me/${getBotUsername()}`;
 
 const ALLOWED_ORIGINS = new Set<string>([
   'https://cashrc2027.ai.studio',
@@ -94,14 +114,20 @@ function evaluateDeviceRisk(userAgent: string, signals: DeviceSignals): string |
   return undefined;
 }
 
+function extractInitData(req: Request, bodyInitData?: string): string {
+  const raw = (bodyInitData || String(req.headers['x-telegram-init-data'] || '')).trim();
+  return raw.replace(/^[?#]+/, '');
+}
+
 function verifyTelegramInitData(
   initData: string,
   token: string,
+  maxAgeSeconds = 86400,
 ): { ok: boolean; user?: { id: number; first_name?: string; username?: string }; error?: string } {
   if (!initData || !token) return { ok: false, error: 'Missing initData or BOT_TOKEN' };
   const params = new URLSearchParams(initData);
   const hash = params.get('hash');
-  if (!hash || !/^[a-fA-F0-9]{64}$/.test(hash)) return { ok: false, error: 'Invalid hash' };
+  if (!hash || !/^[a-fA-F0-9]{64}$/.test(hash)) return { ok: false, error: 'Invalid or missing initData signature' };
   const pairs: string[] = [];
   params.forEach((v, k) => {
     if (k !== 'hash') pairs.push(`${k}=${v}`);
@@ -110,7 +136,15 @@ function verifyTelegramInitData(
   const secretKey = crypto.createHmac('sha256', 'WebAppData').update(token).digest();
   const computed = crypto.createHmac('sha256', secretKey).update(pairs.join('\n')).digest('hex');
   if (!crypto.timingSafeEqual(Buffer.from(computed), Buffer.from(hash.toLowerCase()))) {
-    return { ok: false, error: 'HMAC signature mismatch' };
+    return { ok: false, error: 'initData HMAC signature mismatch' };
+  }
+  const authDateRaw = Number(params.get('auth_date') || '0');
+  if (!Number.isFinite(authDateRaw) || authDateRaw <= 0) {
+    return { ok: false, error: 'Missing auth_date' };
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (maxAgeSeconds > 0 && nowSec - authDateRaw > maxAgeSeconds) {
+    return { ok: false, error: 'initData expired; reopen Mini App from Telegram' };
   }
   const rawUser = params.get('user');
   if (!rawUser) return { ok: false, error: 'Missing user field' };
@@ -122,42 +156,48 @@ function verifyTelegramInitData(
   }
 }
 
-function resolveUserFromRequest(req: Request, initData: string): {
+function authenticateTelegramRequest(initData: string): {
   ok: boolean;
-  previewMode?: boolean;
+  httpStatus?: number;
+  statusCode?: 'missing_init_data' | 'missing_bot_token' | 'invalid_init_data';
   user?: { id: number; first_name: string; username: string | null };
   error?: string;
 } {
-  if (initData && BOT_TOKEN) {
-    const verified = verifyTelegramInitData(initData, BOT_TOKEN);
-    if (!verified.ok || !verified.user) {
-      return { ok: false, error: verified.error || 'Invalid Telegram authentication.' };
-    }
+  if (!initData) {
     return {
-      ok: true,
-      previewMode: false,
-      user: {
-        id: verified.user.id,
-        first_name: verified.user.first_name || 'Member',
-        username: verified.user.username || null,
-      },
+      ok: false,
+      httpStatus: 401,
+      statusCode: 'missing_init_data',
+      error: `Open this verification gate from ${BOT_HANDLE} in Telegram.`,
     };
   }
 
-  // Only allow preview fallback when running locally without BOT_TOKEN and without spoofed initData
-  if (!BOT_TOKEN && !initData && process.env.NODE_ENV !== 'production') {
-    const reqIp = req.ip || 'preview';
-    const previewId = 900000000 + (parseInt(sha256Hex(reqIp).slice(0, 6), 16) % 999999);
+  if (!BOT_TOKEN) {
     return {
-      ok: true,
-      previewMode: true,
-      user: { id: previewId, first_name: 'Preview Member', username: null },
+      ok: false,
+      httpStatus: 503,
+      statusCode: 'missing_bot_token',
+      error: 'Verification service is missing BOT_TOKEN in server settings.',
+    };
+  }
+
+  const verified = verifyTelegramInitData(initData, BOT_TOKEN);
+  if (!verified.ok || !verified.user) {
+    return {
+      ok: false,
+      httpStatus: 401,
+      statusCode: 'invalid_init_data',
+      error: verified.error || 'Telegram session could not be verified. Reopen from the bot.',
     };
   }
 
   return {
-    ok: false,
-    error: `Open this verification gate from ${BOT_HANDLE} in Telegram.`,
+    ok: true,
+    user: {
+      id: verified.user.id,
+      first_name: verified.user.first_name || 'Member',
+      username: verified.user.username || null,
+    },
   };
 }
 
@@ -194,25 +234,34 @@ api.get('/health', (_req: Request, res: Response) => {
     ok: true,
     mode: 'device-verification-only',
     bot_handle: BOT_HANDLE,
+    bot_username: getBotUsername(),
+    bot_link: BOT_LINK,
+    referral_base: `${BOT_LINK}?start=ref_`,
     mini_app_url: MINI_APP_URL,
   });
 });
 
 api.post('/device/status', (req: Request, res: Response) => {
   const body = (req.body || {}) as { initData?: string };
-  const initData = body.initData || String(req.headers['x-telegram-init-data'] || '');
-  const resolved = resolveUserFromRequest(req, initData);
-  if (!resolved.ok || !resolved.user) {
-    res.status(401).json({ ok: false, error: resolved.error || 'Unauthorized' });
+  const initData = extractInitData(req, body.initData);
+  const auth = authenticateTelegramRequest(initData);
+  if (!auth.ok || !auth.user) {
+    res.status(auth.httpStatus || 401).json({
+      ok: false,
+      status: auth.statusCode || 'invalid_init_data',
+      bot_handle: BOT_HANDLE,
+      bot_link: BOT_LINK,
+      error: auth.error || 'Unauthorized',
+    });
     return;
   }
 
-  let user = previewUsers.get(resolved.user.id);
+  let user = previewUsers.get(auth.user.id);
   if (!user) {
     user = {
-      tg_id: resolved.user.id,
-      first_name: resolved.user.first_name,
-      username: resolved.user.username,
+      tg_id: auth.user.id,
+      first_name: auth.user.first_name,
+      username: auth.user.username,
       device_verified: false,
       device_epoch: 0,
       device_hash: null,
@@ -226,17 +275,23 @@ api.post('/device/status', (req: Request, res: Response) => {
     already_verified: user.device_verified && user.device_epoch === globalDeviceEpoch,
     device_epoch: globalDeviceEpoch,
     bot_handle: BOT_HANDLE,
+    bot_link: BOT_LINK,
     first_name: user.first_name,
-    preview_mode: Boolean(resolved.previewMode),
   });
 });
 
 api.post('/device/verify', (req: Request, res: Response) => {
   const body = (req.body || {}) as { initData?: string } & DeviceSignals;
-  const initData = body.initData || String(req.headers['x-telegram-init-data'] || '');
-  const resolved = resolveUserFromRequest(req, initData);
-  if (!resolved.ok || !resolved.user) {
-    res.status(401).json({ ok: false, error: resolved.error || 'Invalid Telegram authentication.' });
+  const initData = extractInitData(req, body.initData);
+  const auth = authenticateTelegramRequest(initData);
+  if (!auth.ok || !auth.user) {
+    res.status(auth.httpStatus || 401).json({
+      ok: false,
+      status: auth.statusCode || 'invalid_init_data',
+      bot_handle: BOT_HANDLE,
+      bot_link: BOT_LINK,
+      error: auth.error || 'Invalid Telegram authentication.',
+    });
     return;
   }
 
@@ -256,7 +311,7 @@ api.post('/device/verify', (req: Request, res: Response) => {
   if (flaggedReason) {
     deviceBindings.set(saltedDeviceHash, {
       device_hash: saltedDeviceHash,
-      primary_tg_id: resolved.user.id,
+      primary_tg_id: auth.user.id,
       flagged: 1,
       user_agent_hash: uaHash,
       created_at: now,
@@ -265,6 +320,8 @@ api.post('/device/verify', (req: Request, res: Response) => {
     res.status(403).json({
       ok: false,
       status: 'flagged',
+      bot_handle: BOT_HANDLE,
+      bot_link: BOT_LINK,
       masked_device: maskedDevice,
       error: `${flaggedReason}. Please verify from a real mobile device.`,
     });
@@ -272,12 +329,14 @@ api.post('/device/verify', (req: Request, res: Response) => {
   }
 
   const existing = deviceBindings.get(saltedDeviceHash);
-  if (existing && existing.primary_tg_id !== resolved.user.id) {
+  if (existing && existing.primary_tg_id !== auth.user.id) {
     existing.flagged = 1;
     existing.last_seen_at = now;
     res.status(403).json({
       ok: false,
       status: 'duplicate',
+      bot_handle: BOT_HANDLE,
+      bot_link: BOT_LINK,
       masked_device: maskedDevice,
       error: 'This device is already bound to another account.',
     });
@@ -286,17 +345,17 @@ api.post('/device/verify', (req: Request, res: Response) => {
 
   deviceBindings.set(saltedDeviceHash, {
     device_hash: saltedDeviceHash,
-    primary_tg_id: resolved.user.id,
+    primary_tg_id: auth.user.id,
     flagged: 0,
     user_agent_hash: uaHash,
     created_at: existing?.created_at || now,
     last_seen_at: now,
   });
 
-  const user = previewUsers.get(resolved.user.id) || {
-    tg_id: resolved.user.id,
-    first_name: resolved.user.first_name,
-    username: resolved.user.username,
+  const user = previewUsers.get(auth.user.id) || {
+    tg_id: auth.user.id,
+    first_name: auth.user.first_name,
+    username: auth.user.username,
     device_verified: false,
     device_epoch: 0,
     device_hash: null,
@@ -312,7 +371,7 @@ api.post('/device/verify', (req: Request, res: Response) => {
     masked_device: maskedDevice,
     device_epoch: globalDeviceEpoch,
     bot_handle: BOT_HANDLE,
-    preview_mode: Boolean(resolved.previewMode),
+    bot_link: BOT_LINK,
   });
 });
 
@@ -320,6 +379,8 @@ api.post('/device/verify', (req: Request, res: Response) => {
 api.all('*', (_req: Request, res: Response) => {
   res.status(403).json({
     ok: false,
+    bot_handle: BOT_HANDLE,
+    bot_link: BOT_LINK,
     error: `This Mini App is strictly a one-time Device Verification gate. Use ${BOT_HANDLE} in Telegram for all actions.`,
   });
 });

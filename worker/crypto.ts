@@ -65,11 +65,13 @@ export async function verifyTelegramInitData(
   if (!initData || typeof initData !== 'string') {
     return { ok: false, error: 'Missing initData' };
   }
-  if (!botToken) {
+  const cleanToken = (botToken || '').trim();
+  if (!cleanToken) {
     return { ok: false, error: 'BOT_TOKEN is not configured on Worker' };
   }
 
-  const params = new URLSearchParams(initData);
+  const normalized = initData.trim().replace(/^[?#]+/, '');
+  const params = new URLSearchParams(normalized);
   const hash = params.get('hash');
   if (!hash || !/^[a-fA-F0-9]{64}$/.test(hash)) {
     return { ok: false, error: 'Invalid or missing initData signature' };
@@ -84,7 +86,7 @@ export async function verifyTelegramInitData(
   pairs.sort();
   const dataCheckString = pairs.join('\n');
 
-  const secretKey = await hmacSha256(encoder.encode('WebAppData'), botToken);
+  const secretKey = await hmacSha256(encoder.encode('WebAppData'), cleanToken);
   const computed = toHex(await hmacSha256(secretKey, dataCheckString));
 
   if (!timingSafeEqualHex(computed.toLowerCase(), hash.toLowerCase())) {

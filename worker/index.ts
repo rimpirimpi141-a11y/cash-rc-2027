@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { createApiRouter } from './api';
 import { createBot, removePersistentMenuButton } from './bot';
 import { checkBotAdminInChannel, processBroadcastQueueTick } from './db';
-import { getMiniAppUrl, type Env, type ForceChannelRow } from './types';
+import { BOT_HANDLE, getBotDeepLink, getBotUsername, getMiniAppUrl, type Env, type ForceChannelRow } from './types';
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -72,6 +72,9 @@ app.get('/webhook', (c) => {
     webhook_secret_enabled: secretEnabled,
     payout_mode: 'instant_stock',
     allowed_updates: ['message', 'callback_query', 'chat_member', 'my_chat_member', 'chat_join_request'],
+    bot_handle: BOT_HANDLE,
+    bot_username: getBotUsername(c.env),
+    referral_link_base: `${getBotDeepLink(c.env)}?start=ref_`,
     mini_app_url: getMiniAppUrl(c.env),
   });
 });

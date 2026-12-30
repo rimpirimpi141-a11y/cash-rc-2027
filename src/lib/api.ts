@@ -1,15 +1,29 @@
 import type { DeviceSignals } from '../types';
 
 export const BOT_HANDLE = '@cashrc2027app';
-export const BOT_LINK = 'https://t.me/CashRC2027Bot';
+export const REFERRAL_BOT_USERNAME = 'CashRC2027Bot';
+export const BOT_LINK = `https://t.me/${REFERRAL_BOT_USERNAME}`;
+
+export function getReferralLink(tgId: number): string {
+  return `${BOT_LINK}?start=ref_${tgId}`;
+}
 
 export const DEFAULT_MINI_APP_URL = 'https://cashrc2027.ai.studio';
 export const MINI_APP_URL =
   ((import.meta.env?.VITE_MINI_APP_URL as string | undefined) || '').trim().replace(/\/+$/, '') ||
   DEFAULT_MINI_APP_URL;
 
+interface TelegramWebAppUser {
+  id?: number;
+  first_name?: string;
+  username?: string;
+}
+
 interface TelegramWebApp {
   initData?: string;
+  initDataUnsafe?: { user?: TelegramWebAppUser };
+  platform?: string;
+  version?: string;
   ready?: () => void;
   expand?: () => void;
   close?: () => void;
@@ -17,12 +31,83 @@ interface TelegramWebApp {
   setBackgroundColor?: (c: string) => void;
 }
 
+export interface TelegramContext {
+  sdkLoaded: boolean;
+  insideTelegram: boolean;
+  platform: string;
+  initData: string;
+  unsafeUserId?: number;
+  unsafeFirstName?: string;
+}
+
 function getWebApp(): TelegramWebApp | undefined {
   return (window as unknown as { Telegram?: { WebApp?: TelegramWebApp } }).Telegram?.WebApp;
 }
 
+function extractTgWebAppDataFromUrl(): string {
+  try {
+    const hashRaw = window.location.hash.replace(/^#/, '');
+    if (hashRaw) {
+      const hashParams = new URLSearchParams(hashRaw);
+      const fromHash = hashParams.get('tgWebAppData');
+      if (fromHash && fromHash.trim().length > 0) return fromHash.trim();
+    }
+    const searchParams = new URLSearchParams(window.location.search);
+    const fromSearch = searchParams.get('tgWebAppData');
+    if (fromSearch && fromSearch.trim().length > 0) return fromSearch.trim();
+  } catch {
+    // Ignore URL parsing errors
+  }
+  return '';
+}
+
+export function readTelegramContext(): TelegramContext {
+  const tg = getWebApp();
+  const sdkInitData = (tg?.initData || '').trim();
+  const urlInitData = extractTgWebAppDataFromUrl();
+  const initData = sdkInitData || urlInitData;
+  const platform = (tg?.platform || '').trim();
+  const unsafeUser = tg?.initDataUnsafe?.user;
+  const unsafeUserId =
+    unsafeUser && typeof unsafeUser.id === 'number' && unsafeUser.id > 0 ? unsafeUser.id : undefined;
+
+  // Strictly true only when real Telegram WebApp context is present
+  const hasRealPlatform = Boolean(platform && platform !== 'unknown');
+  const insideTelegram = initData.length > 0 || (hasRealPlatform && Boolean(unsafeUserId));
+
+  return {
+    sdkLoaded: Boolean(tg),
+    insideTelegram,
+    platform: platform || 'unknown',
+    initData,
+    unsafeUserId,
+    unsafeFirstName: unsafeUser?.first_name,
+  };
+}
+
+/**
+ * Waits briefly for Telegram's WebApp SDK (window.Telegram.WebApp) to initialize
+ * before deciding whether the page was opened inside Telegram or externally.
+ */
+export async function waitForTelegramContext(timeoutMs = 1500): Promise<TelegramContext> {
+  const started = Date.now();
+  let ctx = readTelegramContext();
+  if (ctx.initData.length > 0) return ctx;
+
+  while (Date.now() - started < timeoutMs) {
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 60));
+    ctx = readTelegramContext();
+    if (ctx.initData.length > 0) return ctx;
+    // If SDK is loaded with a real platform and user ID, give it one short extra cycle for initData
+    if (ctx.sdkLoaded && ctx.platform !== 'unknown' && ctx.unsafeUserId && Date.now() - started > 500) {
+      return ctx;
+    }
+  }
+  return ctx;
+}
+
 export function getTelegramInitData(): string {
-  return getWebApp()?.initData || '';
+  return readTelegramContext().initData;
 }
 
 export function initTelegramWebApp() {
@@ -37,14 +122,19 @@ export function initTelegramWebApp() {
 
 export function closeTelegramWebApp(): boolean {
   const tg = getWebApp();
-  if (tg?.close && Boolean(tg.initData)) {
+  const ctx = readTelegramContext();
+  if (tg?.close && ctx.insideTelegram) {
     tg.close();
     return true;
   }
   return false;
 }
 
-export async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<{ ok: boolean; status: number; data: T }> {
+export async function apiRequest<T>(
+  path: string,
+  options: RequestInit = {},
+  explicitInitData?: string,
+): Promise<{ ok: boolean; status: number; data: T }> {
   const apiBase = ((import.meta.env?.VITE_API_BASE_URL as string | undefined) || '').trim().replace(/\/+$/, '');
   const method = (options.method || 'GET').toUpperCase();
   let targetUrl = path.startsWith('http://') || path.startsWith('https://') ? path : `${apiBase}${path}`;
@@ -59,7 +149,7 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
     ...((options.headers as Record<string, string>) || {}),
   };
 
-  const initData = getTelegramInitData();
+  const initData = (explicitInitData ?? getTelegramInitData()).trim();
   if (initData) {
     headers['X-Telegram-Init-Data'] = initData;
   }
