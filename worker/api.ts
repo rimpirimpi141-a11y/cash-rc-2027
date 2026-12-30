@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
+import { runInBackground, runWithWaitUntil } from './bg';
 import { unlockUserInBotAfterVerify } from './bot';
 import { maskDeviceHash, sha256Hex, verifyTelegramInitData } from './crypto';
 import {
@@ -168,7 +169,20 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
       username: verified.user.username,
       first_name: verified.user.first_name,
     });
-    if (isNew) await logNewUserJoined(c.env, user);
+    if (isNew) {
+      let waitUntil: ((p: Promise<unknown>) => void) | undefined;
+      try {
+        const execCtx = c.executionCtx;
+        if (execCtx && typeof execCtx.waitUntil === 'function') {
+          waitUntil = execCtx.waitUntil.bind(execCtx);
+        }
+      } catch {
+        waitUntil = undefined;
+      }
+      await runWithWaitUntil(waitUntil, async () => {
+        runInBackground(logNewUserJoined(c.env, user), `api_new_user_log:${user.tg_id}`);
+      });
+    }
 
     if (user.is_banned) {
       return c.json(

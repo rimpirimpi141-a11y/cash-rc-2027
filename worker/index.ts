@@ -105,10 +105,15 @@ app.post('/webhook', async (c) => {
 
   try {
     const handler = getCachedWebhookHandler(c.env);
-    const waitUntil =
-      typeof c.executionCtx?.waitUntil === 'function'
-        ? c.executionCtx.waitUntil.bind(c.executionCtx)
-        : undefined;
+    let waitUntil: ((p: Promise<unknown>) => void) | undefined;
+    try {
+      const execCtx = c.executionCtx;
+      if (execCtx && typeof execCtx.waitUntil === 'function') {
+        waitUntil = execCtx.waitUntil.bind(execCtx);
+      }
+    } catch {
+      waitUntil = undefined;
+    }
     return await runWithWaitUntil(waitUntil, () => handler(c));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
