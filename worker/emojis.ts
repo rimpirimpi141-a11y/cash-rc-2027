@@ -82,13 +82,13 @@ export function tgQuoteLog(title: string, lines: string[], iconId: string = EMOJ
 }
 
 export function isTelegramEntityError(description: string): boolean {
-  return /ENTITY_TEXT_INVALID|CUSTOM_EMOJI_INVALID|DOCUMENT_INVALID|can't parse entities|parse entities/i.test(
+  return /ENTITY_TEXT_INVALID|CUSTOM_EMOJI_INVALID|DOCUMENT_INVALID|can't parse entities|parse entities|can't find end of the entity|unsupported start tag|unexpected end tag|ENTITY_/i.test(
     description,
   );
 }
 
 export function isTelegramButtonStyleError(description: string): boolean {
-  return /BUTTON_CUSTOM_EMOJI_INVALID|BUTTON_STYLE_INVALID|STYLE_INVALID|CUSTOM_EMOJI|wrong type of the web page content|Bad Request: can't parse reply keyboard|reply_markup/i.test(
+  return /BUTTON_CUSTOM_EMOJI_INVALID|BUTTON_STYLE_INVALID|BUTTON_TYPE_INVALID|STYLE_INVALID|CUSTOM_EMOJI|icon_custom_emoji_id|wrong type of the web page content|Bad Request: can't parse reply keyboard|reply_markup|KEYBOARD_|INLINE_KEYBOARD/i.test(
     description,
   );
 }

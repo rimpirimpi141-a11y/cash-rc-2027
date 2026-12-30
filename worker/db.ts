@@ -1,3 +1,4 @@
+import { fetchWithTimeout, runInBackground } from './bg';
 import { maskDeviceHash, maskRcCode, signTestInitData, verifyTelegramInitData } from './crypto';
 import {
   EMOJI_IDS,
@@ -69,7 +70,14 @@ export async function enableForeignKeys(db: D1Database): Promise<void> {
   await db.prepare('PRAGMA foreign_keys = ON').run();
 }
 
-export async function ensureRuntimeSanity(db: D1Database): Promise<{ ok: boolean; missingTables: string[] }> {
+const SANITY_CACHE_TTL_MS = 10 * 60 * 1000;
+let lastSanityOkAt = 0;
+
+export async function ensureRuntimeSanity(db: D1Database, force = false): Promise<{ ok: boolean; missingTables: string[] }> {
+  if (!force && lastSanityOkAt > 0 && Date.now() - lastSanityOkAt < SANITY_CACHE_TTL_MS) {
+    return { ok: true, missingTables: [] };
+  }
+
   await enableForeignKeys(db);
   const { results } = await db
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -87,6 +95,7 @@ export async function ensureRuntimeSanity(db: D1Database): Promise<{ ok: boolean
       .bind(key, value, now),
   );
   await db.batch(stmts);
+  lastSanityOkAt = now;
   return { ok: true, missingTables: [] };
 }
 
@@ -235,16 +244,20 @@ export async function sendTelegramMessageSafe(
   htmlBody: string,
 ): Promise<{ sent: boolean; status?: number; retryAfter?: number; error?: string }> {
   try {
-    let res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: htmlBody,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-      }),
-    });
+    let res = await fetchWithTimeout(
+      `https://api.telegram.org/bot${botToken}/sendMessage`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: htmlBody,
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+        }),
+      },
+      3000,
+    );
 
     if (res.ok) return { sent: true, status: res.status };
 
@@ -293,36 +306,82 @@ export async function upsertUserProfile(
   db: D1Database,
   input: { tg_id: number; username?: string; first_name?: string; referrer_id?: number | null },
 ): Promise<{ user: UserRow; isNew: boolean }> {
-  await enableForeignKeys(db);
   const existing = await getUser(db, input.tg_id);
   const now = Date.now();
 
   if (existing) {
-    await db
-      .prepare('UPDATE users SET username = ?, first_name = ?, updated_at = ? WHERE tg_id = ?')
-      .bind(input.username ?? existing.username, input.first_name ?? existing.first_name, now, input.tg_id)
-      .run();
-    return { user: (await getUser(db, input.tg_id))!, isNew: false };
+    const nextUsername = input.username ?? existing.username;
+    const nextFirstName = input.first_name ?? existing.first_name;
+    if (nextUsername !== existing.username || nextFirstName !== existing.first_name) {
+      await db
+        .prepare('UPDATE users SET username = ?, first_name = ?, updated_at = ? WHERE tg_id = ?')
+        .bind(nextUsername, nextFirstName, now, input.tg_id)
+        .run()
+        .catch((err) => {
+          console.warn(`[db] upsertUserProfile update user_id=${input.tg_id}:`, err instanceof Error ? err.message : String(err));
+        });
+    }
+    return {
+      user: {
+        ...existing,
+        username: nextUsername,
+        first_name: nextFirstName,
+        updated_at: now,
+      },
+      isNew: false,
+    };
   }
 
+  // Isolate referral check so a missing/invalid referrer never aborts new user signup
   let validReferrer: number | null = null;
   if (input.referrer_id && input.referrer_id !== input.tg_id) {
-    const refUser = await getUser(db, input.referrer_id);
-    if (refUser && !refUser.is_banned) validReferrer = refUser.tg_id;
+    try {
+      const refUser = await getUser(db, input.referrer_id);
+      if (refUser && !refUser.is_banned) validReferrer = refUser.tg_id;
+    } catch (err) {
+      console.warn(`[db] referrer lookup user_id=${input.tg_id} ref=${input.referrer_id}:`, err instanceof Error ? err.message : String(err));
+    }
   }
 
+  // Race-safe insert: double-tapping /start cannot throw a UNIQUE constraint error
   await db
     .prepare(
       `INSERT INTO users (
         tg_id, username, first_name, referrer_id, balance, pending_penalty,
         total_earned, total_withdrawn, refer_count, device_verified, survey_completed,
         is_banned, joined_at, updated_at
-      ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, ?, ?)
+      ON CONFLICT(tg_id) DO NOTHING`,
     )
     .bind(input.tg_id, input.username ?? null, input.first_name ?? null, validReferrer, now, now)
     .run();
 
-  return { user: (await getUser(db, input.tg_id))!, isNew: true };
+  const saved = await getUser(db, input.tg_id);
+  if (saved) {
+    return { user: saved, isNew: saved.joined_at === now };
+  }
+
+  return {
+    user: {
+      tg_id: input.tg_id,
+      username: input.username ?? null,
+      first_name: input.first_name ?? null,
+      referrer_id: validReferrer,
+      balance: 0,
+      pending_penalty: 0,
+      total_earned: 0,
+      total_withdrawn: 0,
+      refer_count: 0,
+      device_hash: null,
+      device_verified: 0,
+      device_verified_at: null,
+      survey_completed: 0,
+      is_banned: 0,
+      joined_at: now,
+      updated_at: now,
+    },
+    isNew: true,
+  };
 }
 
 export async function logNewUserJoined(env: Env, user: UserRow): Promise<void> {
@@ -954,18 +1013,32 @@ export async function resetAllDeviceVerifications(
   return { newEpoch };
 }
 
+let cachedBotIdToken = '';
+let cachedBotId = 0;
+
+async function getBotTelegramId(botToken: string): Promise<number | null> {
+  if (cachedBotId > 0 && cachedBotIdToken === botToken) return cachedBotId;
+  const meRes = await fetchWithTimeout(`https://api.telegram.org/bot${botToken}/getMe`, undefined, 2500);
+  const meData = (await meRes.json()) as { ok: boolean; result?: { id: number } };
+  if (!meData.ok || !meData.result?.id) return null;
+  cachedBotIdToken = botToken;
+  cachedBotId = meData.result.id;
+  return cachedBotId;
+}
+
 export async function checkBotAdminInChannel(
   env: Env,
   channel: ForceChannelRow,
 ): Promise<{ isAdmin: boolean; error?: string }> {
   if (!env.BOT_TOKEN) return { isAdmin: Boolean(channel.bot_is_admin) };
   try {
-    const meRes = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/getMe`);
-    const meData = (await meRes.json()) as { ok: boolean; result?: { id: number } };
-    if (!meData.ok || !meData.result?.id) return { isAdmin: false, error: 'getMe failed' };
+    const botId = await getBotTelegramId(env.BOT_TOKEN);
+    if (!botId) return { isAdmin: false, error: 'getMe failed' };
 
-    const cmRes = await fetch(
-      `https://api.telegram.org/bot${env.BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(channel.chat_id)}&user_id=${meData.result.id}`,
+    const cmRes = await fetchWithTimeout(
+      `https://api.telegram.org/bot${env.BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(channel.chat_id)}&user_id=${botId}`,
+      undefined,
+      2500,
     );
     const cmData = (await cmRes.json()) as { ok: boolean; result?: { status: string }; description?: string };
     const status = cmData.result?.status;
@@ -1204,57 +1277,98 @@ export async function verifyUserForceChannels(
   tgId: number,
   stage: ForceChannelStage,
 ): Promise<{ passed: boolean; missing: ForceChannelRow[]; disabledCount: number }> {
-  const channels = await getActiveChannels(env.DB, stage);
+  let channels: ForceChannelRow[] = [];
+  try {
+    channels = await getActiveChannels(env.DB, stage);
+  } catch (err) {
+    console.warn(`[channels] getActiveChannels user_id=${tgId} stage=${stage}:`, err instanceof Error ? err.message : String(err));
+    return { passed: true, missing: [], disabledCount: 0 };
+  }
+
+  if (channels.length === 0) return { passed: true, missing: [], disabledCount: 0 };
+  if (!env.BOT_TOKEN) return { passed: false, missing: channels, disabledCount: 0 };
+
+  const now = Date.now();
+
+  // Check ALL active channels concurrently with short timeouts instead of slow sequential loops
+  const outcomes = await Promise.allSettled(
+    channels.map(async (ch): Promise<{ kind: 'joined' | 'missing' | 'disabled'; channel: ForceChannelRow }> => {
+      try {
+        const res = await fetchWithTimeout(
+          `https://api.telegram.org/bot${env.BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(ch.chat_id)}&user_id=${tgId}`,
+          undefined,
+          2500,
+        );
+        const data = (await res.json().catch(() => ({ ok: false }))) as {
+          ok: boolean;
+          description?: string;
+          result?: { status: string };
+        };
+
+        if (data.ok) {
+          const status = data.result?.status;
+          const joined =
+            status === 'member' || status === 'administrator' || status === 'creator' || status === 'restricted';
+
+          if (joined) {
+            // Upsert channel_joins in background so /start replies instantaneously
+            runInBackground(
+              env.DB
+                .prepare(
+                  `INSERT INTO channel_joins (tg_id, chat_id, joined_at, left_at, penalty_applied)
+                   VALUES (?, ?, ?, NULL, 0)
+                   ON CONFLICT(tg_id, chat_id) DO UPDATE SET left_at = NULL`,
+                )
+                .bind(tgId, ch.chat_id, now)
+                .run(),
+              `channel_join_upsert:${tgId}:${ch.chat_id}`,
+            );
+            return { kind: 'joined', channel: ch };
+          }
+        } else {
+          const desc = String(data.description || '').toLowerCase();
+          // If bot appears kicked/not admin/chat not found, audit in background (never block /start)
+          if (/chat not found|bot was kicked|not a member|need administrator|forbidden|inaccessible/.test(desc)) {
+            console.warn(`[channels] bot access warning user_id=${tgId} channel=${ch.chat_id}: ${data.description}`);
+            runInBackground(checkBotAdminInChannel(env, ch), `audit_ch_admin:${ch.chat_id}`);
+            return { kind: 'disabled', channel: ch };
+          }
+        }
+
+        // Check pending join request (left_at = -1) or leave penalty trigger
+        const joinRow = await env.DB
+          .prepare('SELECT id, left_at FROM channel_joins WHERE tg_id = ? AND chat_id = ?')
+          .bind(tgId, ch.chat_id)
+          .first<{ id: number; left_at: number | null }>()
+          .catch(() => null);
+
+        if (joinRow && joinRow.left_at === -1) {
+          return { kind: 'joined', channel: ch };
+        }
+
+        if (joinRow && joinRow.left_at === null) {
+          runInBackground(handleChannelLeavePenalty(env, tgId, ch.chat_id), `leave_penalty:${tgId}:${ch.chat_id}`);
+        }
+
+        return { kind: 'missing', channel: ch };
+      } catch (err) {
+        console.warn(
+          `[channels] check failed user_id=${tgId} channel=${ch.chat_id}:`,
+          err instanceof Error ? err.message : String(err),
+        );
+        return { kind: 'missing', channel: ch };
+      }
+    }),
+  );
+
   const missing: ForceChannelRow[] = [];
   let disabledCount = 0;
 
-  if (!env.BOT_TOKEN) return { passed: channels.length === 0, missing: channels, disabledCount: 0 };
-
-  const now = Date.now();
-  for (const ch of channels) {
-    const adminCheck = await checkBotAdminInChannel(env, ch);
-    if (!adminCheck.isAdmin) {
-      disabledCount++;
-      continue;
+  for (const outcome of outcomes) {
+    if (outcome.status === 'fulfilled') {
+      if (outcome.value.kind === 'missing') missing.push(outcome.value.channel);
+      else if (outcome.value.kind === 'disabled') disabledCount++;
     }
-
-    const res = await fetch(
-      `https://api.telegram.org/bot${env.BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(ch.chat_id)}&user_id=${tgId}`,
-    );
-    const data = (await res.json()) as { ok: boolean; result?: { status: string } };
-    const status = data.result?.status;
-    const joined =
-      data.ok &&
-      (status === 'member' || status === 'administrator' || status === 'creator' || status === 'restricted');
-
-    if (joined) {
-      await env.DB
-        .prepare(
-          `INSERT INTO channel_joins (tg_id, chat_id, joined_at, left_at, penalty_applied)
-           VALUES (?, ?, ?, NULL, 0)
-           ON CONFLICT(tg_id, chat_id) DO UPDATE SET left_at = NULL`,
-        )
-        .bind(tgId, ch.chat_id, now)
-        .run();
-      continue;
-    }
-
-    // Check if user submitted a pending join request for an approval-required private channel (left_at = -1)
-    const joinRow = await env.DB
-      .prepare('SELECT id, left_at FROM channel_joins WHERE tg_id = ? AND chat_id = ?')
-      .bind(tgId, ch.chat_id)
-      .first<{ id: number; left_at: number | null }>();
-
-    if (joinRow && joinRow.left_at === -1) {
-      continue;
-    }
-
-    // If user previously verified membership (left_at IS NULL) and is now gone, trigger leave penalty immediately
-    if (joinRow && joinRow.left_at === null) {
-      await handleChannelLeavePenalty(env, tgId, ch.chat_id);
-    }
-
-    missing.push(ch);
   }
 
   return { passed: missing.length === 0, missing, disabledCount };

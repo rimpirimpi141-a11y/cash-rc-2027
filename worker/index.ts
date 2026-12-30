@@ -1,6 +1,7 @@
 import { webhookCallback } from 'grammy';
 import { Hono } from 'hono';
 import { createApiRouter } from './api';
+import { runWithWaitUntil } from './bg';
 import { createBot, removePersistentMenuButton } from './bot';
 import { checkBotAdminInChannel, processBroadcastQueueTick } from './db';
 import { BOT_HANDLE, getBotDeepLink, getBotUsername, getMiniAppUrl, type Env, type ForceChannelRow } from './types';
@@ -104,7 +105,11 @@ app.post('/webhook', async (c) => {
 
   try {
     const handler = getCachedWebhookHandler(c.env);
-    return await handler(c);
+    const waitUntil =
+      typeof c.executionCtx?.waitUntil === 'function'
+        ? c.executionCtx.waitUntil.bind(c.executionCtx)
+        : undefined;
+    return await runWithWaitUntil(waitUntil, () => handler(c));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error('[webhook] Update handling error:', message);

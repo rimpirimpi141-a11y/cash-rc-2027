@@ -1,5 +1,6 @@
 import { Bot, type Context } from 'grammy';
 import type { InlineKeyboardButton, KeyboardButton } from 'grammy/types';
+import { runInBackground } from './bg';
 import { isSafeExternalUrl } from './crypto';
 import {
   checkBotAdminInChannel,
@@ -54,6 +55,8 @@ import {
   type Env,
   type ForceChannelRow,
   type ForceChannelStage,
+  type SettingsMap,
+  type UserRow,
   type WithdrawalRow,
 } from './types';
 
@@ -261,7 +264,8 @@ export async function unlockUserInBotAfterVerify(env: Env, tgId: number): Promis
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    if (res.status === 400 && (isTelegramButtonStyleError(errText) || isTelegramEntityError(errText))) {
+    console.warn(`[bot] unlockUserInBotAfterVerify tier-1 failed user_id=${tgId} status=${res.status} error=${errText}`);
+    if (res.status === 400) {
       await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -270,7 +274,9 @@ export async function unlockUserInBotAfterVerify(env: Env, tgId: number): Promis
           text: stripTelegramHtml(html),
           reply_markup: stripMarkupStyles(markup),
         }),
-      }).catch(() => undefined);
+      }).catch((e) => {
+        console.error(`[bot] unlockUserInBotAfterVerify fallback failed user_id=${tgId}:`, e instanceof Error ? e.message : String(e));
+      });
     }
   }
 }
@@ -304,17 +310,55 @@ export function createBot(env: Env): Bot {
       }
       if (modified) {
         res = await prev(method, currentPayload as typeof payload, signal);
-        if (!res.ok && res.error_code === 400 && typeof res.description === 'string') {
-          const safest = { ...currentPayload };
-          delete safest.parse_mode;
-          if (safest.reply_markup) safest.reply_markup = stripMarkupStyles(safest.reply_markup);
-          if (typeof safest.text === 'string') safest.text = stripTelegramHtml(safest.text);
-          res = await prev(method, safest as typeof payload, signal);
-        }
+      }
+      // Final safety retry for any remaining 400 rejection on sendMessage/editMessageText
+      if (!res.ok && res.error_code === 400 && (method === 'sendMessage' || method === 'editMessageText')) {
+        console.warn(`[bot] ${method} plain-text final fallback (${res.description})`);
+        const safest = { ...currentPayload };
+        delete safest.parse_mode;
+        if (safest.reply_markup) safest.reply_markup = stripMarkupStyles(safest.reply_markup);
+        if (typeof safest.text === 'string') safest.text = stripTelegramHtml(safest.text);
+        res = await prev(method, safest as typeof payload, signal);
       }
     }
     return res;
   });
+
+  // Multi-tier guaranteed reply helper: never silently drops a user's reply on style/entity/markup errors
+  async function replyGuaranteed(
+    ctx: Context,
+    tgId: number,
+    step: string,
+    html: string,
+    replyMarkup?: unknown,
+  ): Promise<{ message_id?: number } | undefined> {
+    try {
+      return await ctx.reply(html, {
+        parse_mode: 'HTML',
+        ...(replyMarkup ? { reply_markup: replyMarkup as NonNullable<Parameters<typeof ctx.reply>[1]>['reply_markup'] } : {}),
+      });
+    } catch (err1) {
+      const msg1 = err1 instanceof Error ? err1.message : String(err1);
+      console.warn(`[bot] replyGuaranteed tier-1 failed user_id=${tgId} step=${step} error=${msg1}`);
+      const plain = stripTelegramHtml(html) || 'CASH RC 2027 — Please tap /start to continue.';
+      const cleanMarkup = replyMarkup ? stripMarkupStyles(replyMarkup) : undefined;
+      try {
+        return await ctx.reply(plain, {
+          ...(cleanMarkup ? { reply_markup: cleanMarkup as NonNullable<Parameters<typeof ctx.reply>[1]>['reply_markup'] } : {}),
+        });
+      } catch (err2) {
+        const msg2 = err2 instanceof Error ? err2.message : String(err2);
+        console.warn(`[bot] replyGuaranteed tier-2 failed user_id=${tgId} step=${step} error=${msg2}`);
+        try {
+          return await ctx.reply(plain);
+        } catch (err3) {
+          const msg3 = err3 instanceof Error ? err3.message : String(err3);
+          console.error(`[bot] replyGuaranteed FAILED user_id=${tgId} step=${step} error=${msg3}`);
+          return undefined;
+        }
+      }
+    }
+  }
 
   // Track join requests for private / approval-required Force Channels
   bot.on('chat_join_request', async (ctx) => {
@@ -410,15 +454,23 @@ export function createBot(env: Env): Bot {
     }
   });
 
-  // Helper to send ONLY the temporary Verify Device WebApp button & save its message ID
+  // Helper to send ONLY the temporary Verify Device WebApp button & save its message ID non-blockingly
   async function promptTemporaryDeviceGate(ctx: Context, tgId: number) {
-    // Delete any stale previous verify message first
-    const oldMsgId = Number((await getRawSetting(env.DB, `verify_msg_id:${tgId}`)) || '0');
-    if (oldMsgId > 0) {
-      await ctx.api.deleteMessage(tgId, oldMsgId).catch(() => undefined);
-    }
+    // Delete any stale previous verify message in background (never stall user's reply!)
+    runInBackground(
+      (async () => {
+        const oldMsgId = Number((await getRawSetting(env.DB, `verify_msg_id:${tgId}`)) || '0');
+        if (oldMsgId > 0) {
+          await ctx.api.deleteMessage(tgId, oldMsgId).catch(() => undefined);
+        }
+      })(),
+      `delete_stale_verify_msg:${tgId}`,
+    );
 
-    const sent = await ctx.reply(
+    const sent = await replyGuaranteed(
+      ctx,
+      tgId,
+      'prompt_device_gate',
       `${tgBanner()} <b>One-Time Device Verification</b>\n\n` +
         tgQuoteLog(
           'DEVICE SHIELD REQUIRED',
@@ -429,14 +481,14 @@ export function createBot(env: Env): Bot {
           ],
           EMOJI_IDS.alertDouble,
         ),
-      {
-        parse_mode: 'HTML',
-        reply_markup: temporaryVerifyDeviceMarkup(env),
-      },
+      temporaryVerifyDeviceMarkup(env),
     );
 
     if (sent?.message_id) {
-      await setSetting(env.DB, `verify_msg_id:${tgId}`, String(sent.message_id));
+      runInBackground(
+        setSetting(env.DB, `verify_msg_id:${tgId}`, String(sent.message_id)),
+        `save_verify_msg_id:${tgId}`,
+      );
     }
   }
 
@@ -502,129 +554,275 @@ export function createBot(env: Env): Bot {
     }
   }
 
+  const FALLBACK_SETTINGS: SettingsMap = {
+    signup_bonus: 3,
+    refer_bonus: 4,
+    bonus_amount: 1,
+    bonus_cooldown_hours: 24,
+    min_withdraw: 10,
+    withdraw_amount: 10,
+    withdraw_fee: 0,
+    net_rc_value: 10,
+    leave_penalty: 1,
+    leave_window_hours: 30,
+    device_verify_enabled: true,
+    device_epoch: 1,
+    logs_channel_id: '',
+    total_funds: 0,
+    extra_admin_ids: '',
+    maintenance_mode: false,
+  };
+
   // ONLY slash command kept: /start [ref_<tg_id>]
-  // Strict sequence: Force Channels -> Device Verify (temp WebApp button) -> Main Bot Menu
+  // Sub-second, isolated try/catch guards, non-blocking background logs, guaranteed reply for 100% of users.
   bot.command('start', async (ctx) => {
     const from = ctx.from;
     if (!from) return;
-    await clearChatState(env.DB, from.id);
+    const tgId = from.id;
+    let currentStep = 'init';
 
-    const payload = ctx.match?.trim() || '';
-    let referrerId: number | null = null;
-    if (payload.startsWith('ref_')) {
-      const parsed = Number(payload.slice(4));
-      if (Number.isSafeInteger(parsed) && parsed > 0 && parsed !== from.id) {
-        referrerId = parsed;
+    try {
+      // Clear any stale/stuck session state in background (never blocks /start reply)
+      runInBackground(clearChatState(env.DB, tgId), `clear_state:${tgId}`);
+
+      const payload = ctx.match?.trim() || '';
+      let referrerId: number | null = null;
+      if (payload.startsWith('ref_')) {
+        const parsed = Number(payload.slice(4));
+        if (Number.isSafeInteger(parsed) && parsed > 0 && parsed !== tgId) {
+          referrerId = parsed;
+        }
       }
-    }
 
-    const { user, isNew } = await upsertUserProfile(env.DB, {
-      tg_id: from.id,
-      username: from.username,
-      first_name: from.first_name,
-      referrer_id: referrerId,
-    });
+      // Step 1: Upsert user (race-safe + isolated try/catch so a transient D1 blip never drops the reply)
+      currentStep = 'upsert_user';
+      const now = Date.now();
+      let user: UserRow = {
+        tg_id: tgId,
+        username: from.username ?? null,
+        first_name: from.first_name ?? null,
+        referrer_id: null,
+        balance: 0,
+        pending_penalty: 0,
+        total_earned: 0,
+        total_withdrawn: 0,
+        refer_count: 0,
+        device_hash: null,
+        device_verified: 0,
+        device_verified_at: null,
+        survey_completed: 0,
+        is_banned: 0,
+        joined_at: now,
+        updated_at: now,
+      };
+      let isNew = false;
 
-    if (isNew) {
-      await logNewUserJoined(env, user);
-    }
+      try {
+        const upserted = await upsertUserProfile(env.DB, {
+          tg_id: tgId,
+          username: from.username,
+          first_name: from.first_name,
+          referrer_id: referrerId,
+        });
+        user = upserted.user;
+        isNew = upserted.isNew;
+      } catch (err) {
+        console.error(`[start] user_id=${tgId} step=upsert_user error=${err instanceof Error ? err.message : String(err)}`);
+      }
 
-    if (user.is_banned) {
-      await ctx.reply(
-        `${tgEmoji(EMOJI_IDS.errorCross)} <b>Account Suspended</b>\nAccess to ${BOT_HANDLE} is restricted.`,
-        { parse_mode: 'HTML' },
+      // Fire-and-forget Logs Group event (NEVER awaited before replying!)
+      if (isNew) {
+        runInBackground(logNewUserJoined(env, user), `new_user_log:${tgId}`);
+      }
+
+      if (user.is_banned) {
+        await replyGuaranteed(
+          ctx,
+          tgId,
+          'banned',
+          `${tgEmoji(EMOJI_IDS.errorCross)} <b>Account Suspended</b>\nAccess to ${BOT_HANDLE} is restricted.`,
+        );
+        return;
+      }
+
+      // Step 2: Run Force Channel check, settings fetch, and admin check CONCURRENTLY
+      currentStep = 'concurrent_checks';
+      const [gateResult, settingsResult, adminResult] = await Promise.allSettled([
+        verifyUserForceChannels(env, tgId, 'bot_start'),
+        getSettings(env.DB),
+        isAdminUser(env, tgId),
+      ]);
+
+      const gate =
+        gateResult.status === 'fulfilled'
+          ? gateResult.value
+          : (() => {
+              console.error(`[start] user_id=${tgId} step=force_channels error=${String(gateResult.reason)}`);
+              return { passed: true, missing: [] as ForceChannelRow[], disabledCount: 0 };
+            })();
+
+      const settings =
+        settingsResult.status === 'fulfilled'
+          ? settingsResult.value
+          : (() => {
+              console.error(`[start] user_id=${tgId} step=get_settings error=${String(settingsResult.reason)}`);
+              return FALLBACK_SETTINGS;
+            })();
+
+      const isAdmin =
+        adminResult.status === 'fulfilled'
+          ? adminResult.value
+          : (() => {
+              console.error(`[start] user_id=${tgId} step=is_admin error=${String(adminResult.reason)}`);
+              return tgId === PRIMARY_ADMIN_ID;
+            })();
+
+      // Stage 1: Force Channels (compact 2-per-row buttons)
+      if (!gate.passed && gate.missing.length > 0) {
+        currentStep = 'reply_force_channels';
+        await replyGuaranteed(
+          ctx,
+          tgId,
+          'reply_force_channels',
+          `${tgBanner()} <b>CASH RC 2027</b>\n\n` +
+            tgQuoteLog(
+              'COMPLETE MEMBERSHIP',
+              ['Join all required channels below (join requests count too), then tap <b>Verify Channels</b>.'],
+              EMOJI_IDS.warningTriangle,
+            ),
+          forceJoinInlineMarkup(gate.missing),
+        );
+        return;
+      }
+
+      // Stage 2: One-Time Device Shield Gate
+      currentStep = 'device_check';
+      let verified = false;
+      try {
+        verified = await isUserDeviceVerified(env.DB, user, settings);
+      } catch (err) {
+        console.error(`[start] user_id=${tgId} step=device_check error=${err instanceof Error ? err.message : String(err)}`);
+        verified = !settings.device_verify_enabled || Boolean(user.device_verified);
+      }
+
+      if (!verified) {
+        currentStep = 'reply_device_gate';
+        await promptTemporaryDeviceGate(ctx, tgId);
+        return;
+      }
+
+      // Stage 3: Both checks passed -> credit once & unlock Main Bot menu
+      currentStep = 'credit_verified';
+      let signupCredited = false;
+      let displayUser = user;
+      try {
+        const credited = await creditVerifiedSignupAndReferral(env, tgId);
+        signupCredited = credited.signupCredited;
+        if (signupCredited) {
+          displayUser = (await getUser(env.DB, tgId)) || user;
+        }
+      } catch (err) {
+        console.error(`[start] user_id=${tgId} step=credit_verified error=${err instanceof Error ? err.message : String(err)}`);
+      }
+
+      currentStep = 'reply_main_menu';
+      await replyGuaranteed(
+        ctx,
+        tgId,
+        'reply_main_menu',
+        `${tgBanner()} <b>Welcome to CASH RC 2027</b>\n` +
+          `<blockquote>` +
+          `Member: <b>${escapeHtml(from.first_name || 'Member')}</b>\n` +
+          `Vault Balance: <b>INR ${displayUser.balance}</b>\n` +
+          `Live Funds Pool: <b>INR ${settings.total_funds}</b>\n` +
+          `Referrals: <b>${displayUser.refer_count}</b>` +
+          (signupCredited ? `\nSignup Bonus Credited: <b>INR ${settings.signup_bonus}</b>` : '') +
+          `</blockquote>\n` +
+          `${tgEmoji(EMOJI_IDS.tap)} Use the buttons below to navigate ${BOT_HANDLE}.`,
+        mainReplyMarkup(isAdmin),
       );
-      return;
-    }
-
-    // Stage 1: Force Channels (compact 2-per-row buttons)
-    const gate = await verifyUserForceChannels(env, from.id, 'bot_start');
-    if (!gate.passed) {
-      await ctx.reply(
-        `${tgBanner()} <b>CASH RC 2027</b>\n\n` +
-          tgQuoteLog(
-            'COMPLETE MEMBERSHIP',
-            [
-              'Join all required channels below (join requests count too), then tap <b>Verify Channels</b>.',
-            ],
-            EMOJI_IDS.warningTriangle,
-          ),
-        {
-          parse_mode: 'HTML',
-          reply_markup: forceJoinInlineMarkup(gate.missing),
-        },
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[start] user_id=${tgId} step=${currentStep} error=${message}`);
+      await replyGuaranteed(
+        ctx,
+        tgId,
+        'start_fallback',
+        `Welcome to CASH RC 2027 (${BOT_HANDLE}). Tap /start again to refresh your menu.`,
+        mainReplyMarkup(tgId === PRIMARY_ADMIN_ID),
       );
-      return;
     }
-
-    // Stage 2: One-Time Device Shield Gate (do NOT show main menu yet!)
-    const settings = await getSettings(env.DB);
-    const verified = await isUserDeviceVerified(env.DB, user, settings);
-    if (!verified) {
-      await promptTemporaryDeviceGate(ctx, from.id);
-      return;
-    }
-
-    // Stage 3: Both checks passed -> unlock Main Bot menu
-    const credited = await creditVerifiedSignupAndReferral(env, from.id);
-    const freshUser = (await getUser(env.DB, from.id))!;
-    const isAdmin = await isAdminUser(env, from.id);
-
-    await ctx.reply(
-      `${tgBanner()} <b>Welcome to CASH RC 2027</b>\n` +
-        `<blockquote>` +
-        `Member: <b>${escapeHtml(from.first_name || 'Member')}</b>\n` +
-        `Vault Balance: <b>INR ${freshUser.balance}</b>\n` +
-        `Live Funds Pool: <b>INR ${settings.total_funds}</b>\n` +
-        `Referrals: <b>${freshUser.refer_count}</b>` +
-        (credited.signupCredited ? `\nSignup Bonus Credited: <b>INR ${settings.signup_bonus}</b>` : '') +
-        `</blockquote>\n` +
-        `${tgEmoji(EMOJI_IDS.tap)} Use the buttons below to navigate ${BOT_HANDLE}.`,
-      {
-        parse_mode: 'HTML',
-        reply_markup: mainReplyMarkup(isAdmin),
-      },
-    );
   });
 
   bot.callbackQuery('verify_bot_start', async (ctx) => {
-    const gate = await verifyUserForceChannels(env, ctx.from.id, 'bot_start');
-    if (!gate.passed) {
-      await ctx.answerCallbackQuery({
-        text: `Join ${gate.missing.length} remaining channel(s) first.`,
-        show_alert: true,
-      });
-      return;
+    const tgId = ctx.from.id;
+    try {
+      const gate = await verifyUserForceChannels(env, tgId, 'bot_start');
+      if (!gate.passed && gate.missing.length > 0) {
+        await ctx.answerCallbackQuery({
+          text: `Join ${gate.missing.length} remaining channel(s) first.`,
+          show_alert: true,
+        }).catch(() => undefined);
+        return;
+      }
+
+      await ctx.answerCallbackQuery({ text: 'Channels verified!' }).catch(() => undefined);
+      runInBackground(ctx.deleteMessage(), `delete_verify_cb:${tgId}`);
+
+      const [userRes, settingsRes, adminRes] = await Promise.allSettled([
+        getUser(env.DB, tgId),
+        getSettings(env.DB),
+        isAdminUser(env, tgId),
+      ]);
+
+      const user = userRes.status === 'fulfilled' ? userRes.value : null;
+      const settings = settingsRes.status === 'fulfilled' ? settingsRes.value : FALLBACK_SETTINGS;
+      const isAdmin = adminRes.status === 'fulfilled' ? adminRes.value : tgId === PRIMARY_ADMIN_ID;
+
+      let verified = false;
+      if (user) {
+        try {
+          verified = await isUserDeviceVerified(env.DB, user, settings);
+        } catch (err) {
+          console.error(`[verify_bot_start] user_id=${tgId} step=device_check error=${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      if (!verified) {
+        await promptTemporaryDeviceGate(ctx, tgId);
+        return;
+      }
+
+      let signupCredited = false;
+      let displayUser = user;
+      try {
+        const credited = await creditVerifiedSignupAndReferral(env, tgId);
+        signupCredited = credited.signupCredited;
+        if (signupCredited) {
+          displayUser = (await getUser(env.DB, tgId)) || user;
+        }
+      } catch (err) {
+        console.error(`[verify_bot_start] user_id=${tgId} step=credit error=${err instanceof Error ? err.message : String(err)}`);
+      }
+
+      await replyGuaranteed(
+        ctx,
+        tgId,
+        'verify_bot_start_menu',
+        `${tgBanner()} <b>Membership Verified</b>\n` +
+          `<blockquote>` +
+          (signupCredited ? `Signup Bonus: <b>INR ${settings.signup_bonus}</b>\n` : '') +
+          `Vault Balance: <b>INR ${displayUser?.balance ?? 0}</b>\n` +
+          `Live Funds Pool: <b>INR ${settings.total_funds}</b>` +
+          `</blockquote>`,
+        mainReplyMarkup(isAdmin),
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[verify_bot_start] user_id=${tgId} error=${message}`);
+      await ctx.answerCallbackQuery({ text: 'Please try again', show_alert: false }).catch(() => undefined);
+      await replyGuaranteed(ctx, tgId, 'verify_bot_start_fallback', `Membership checked. Tap /start to continue in ${BOT_HANDLE}.`);
     }
-
-    await ctx.answerCallbackQuery({ text: 'Channels verified!' });
-    await ctx.deleteMessage().catch(() => undefined);
-
-    const user = (await getUser(env.DB, ctx.from.id))!;
-    const settings = await getSettings(env.DB);
-    const verified = await isUserDeviceVerified(env.DB, user, settings);
-
-    if (!verified) {
-      await promptTemporaryDeviceGate(ctx, ctx.from.id);
-      return;
-    }
-
-    const credited = await creditVerifiedSignupAndReferral(env, ctx.from.id);
-    const fresh = (await getUser(env.DB, ctx.from.id))!;
-    const isAdmin = await isAdminUser(env, ctx.from.id);
-
-    await ctx.reply(
-      `${tgBanner()} <b>Membership Verified</b>\n` +
-        `<blockquote>` +
-        (credited.signupCredited ? `Signup Bonus: <b>INR ${settings.signup_bonus}</b>\n` : '') +
-        `Vault Balance: <b>INR ${fresh.balance}</b>\n` +
-        `Live Funds Pool: <b>INR ${settings.total_funds}</b>` +
-        `</blockquote>`,
-      {
-        parse_mode: 'HTML',
-        reply_markup: mainReplyMarkup(isAdmin),
-      },
-    );
   });
 
   // ==================== MAIN REPLY KEYBOARD HANDLERS (100% BOT-FIRST) ====================
