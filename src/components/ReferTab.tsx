@@ -1,188 +1,212 @@
-import { Check, Copy, Share2, Trophy, Users } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import { apiRequest } from '../lib/api';
-import type { LeaderboardEntry, ReferralMember } from '../types';
+import React, { useState } from 'react';
+import {
+  Check,
+  Copy,
+  Share2,
+  ShieldAlert,
+  Trophy,
+  UserCheck,
+  Users,
+} from 'lucide-react';
+import type { AppConfig, LeaderboardEntry, ReferralMember, UserProfile } from '../types';
 
 interface ReferTabProps {
+  user: UserProfile;
+  config: AppConfig;
   referLink: string;
-  referBonus: number;
-  leavePenalty: number;
-  leaveWindowHours: number;
+  referrals: ReferralMember[];
+  leaderboard: LeaderboardEntry[];
+  onToast: (msg: string, tone?: 'success' | 'error') => void;
 }
 
-export function ReferTab({ referLink, referBonus, leavePenalty, leaveWindowHours }: ReferTabProps) {
+export const ReferTab: React.FC<ReferTabProps> = ({
+  user,
+  config,
+  referLink,
+  referrals,
+  leaderboard,
+  onToast,
+}) => {
   const [copied, setCopied] = useState(false);
-  const [referrals, setReferrals] = useState<ReferralMember[]>([]);
-  const [referCount, setReferCount] = useState(0);
-  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [subView, setSubView] = useState<'invites' | 'leaderboard'>('invites');
 
-  useEffect(() => {
-    let active = true;
-    Promise.all([
-      apiRequest<{ ok: boolean; refer_count: number; referrals: ReferralMember[] }>('/api/refer'),
-      apiRequest<{ ok: boolean; leaderboard: LeaderboardEntry[] }>('/api/leaderboard'),
-    ])
-      .then(([refData, lbData]) => {
-        if (!active) return;
-        setReferCount(refData.refer_count || 0);
-        setReferrals(refData.referrals || []);
-        setLeaderboard(lbData.leaderboard || []);
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
+  const safeLink = referLink || `https://t.me/CashRC2027Bot?start=ref_${user.tg_id}`;
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(referLink);
+      await navigator.clipboard.writeText(safeLink);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      onToast('Referral link copied!');
+      setTimeout(() => setCopied(false), 2000);
     } catch {
-      setCopied(false);
+      onToast('Could not copy link', 'error');
     }
   };
 
-  const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(referLink)}&text=${encodeURIComponent(
-    'Join CASH RC 2027 and claim New Year rewards!',
-  )}`;
+  const handleShare = () => {
+    const text = `Join CASH RC 2027 and earn ₹${config.signup_bonus} signup bonus plus daily drops and ₹${config.withdraw_amount || 10} Play Store rewards!`;
+    const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(safeLink)}&text=${encodeURIComponent(text)}`;
+    const tg = (window as unknown as { Telegram?: { WebApp?: { openTelegramLink?: (u: string) => void } } }).Telegram?.WebApp;
+    if (tg?.openTelegramLink) {
+      tg.openTelegramLink(shareUrl);
+    } else {
+      window.open(shareUrl, '_blank', 'noopener,noreferrer');
+    }
+  };
 
   return (
-    <div className="space-y-6 animate-rise">
-      <div>
-        <h1 className="text-3xl font-bold tracking-tight text-slate-100">Refer & Earn</h1>
-        <p className="mt-1 text-sm text-slate-400">
-          Earn ₹{referBonus} for every friend who completes force channels and device verification.
-        </p>
-      </div>
-
-      {/* Invite Card */}
-      <div className="rgb-frame p-5 sm:p-6 space-y-5">
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 pb-4 border-b border-white/8">
-          <div>
-            <p className="text-xs text-slate-400">Reward per Invite</p>
-            <p className="font-mono tabular-nums text-2xl font-bold text-emerald-300">₹{referBonus}</p>
+    <div className="space-y-5 animate-rise">
+      {/* Referral Hero Card */}
+      <div className="app-card p-5 sm:p-6 bg-gradient-to-br from-blue-50/90 via-white to-indigo-50/70 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1">
+            <p className="text-xs font-semibold uppercase tracking-wider text-blue-700">
+              Refer &amp; Earn
+            </p>
+            <h2 className="text-2xl font-bold text-slate-900">
+              Earn <span className="text-blue-600 font-mono tabular-nums">₹{config.refer_bonus}</span> per friend
+            </h2>
+            <p className="text-sm text-slate-600 max-w-md">
+              Share your personal link. Your reward unlocks automatically once your friend joins required channels and verifies their device.
+            </p>
           </div>
-          <div>
-            <p className="text-xs text-slate-400">Verified Invites</p>
-            <p className="font-mono tabular-nums text-2xl font-bold text-cyan-300">{referCount}</p>
-          </div>
-          <div className="col-span-2 sm:col-span-1">
-            <p className="text-xs text-slate-400">Retention Window</p>
-            <p className="font-mono tabular-nums text-2xl font-bold text-slate-100">{leaveWindowHours}h</p>
+          <div className="rounded-xl border border-blue-200 bg-white px-4 py-3 text-center min-w-[112px]">
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Total Refers</p>
+            <p className="font-mono text-2xl font-bold text-blue-700 tabular-nums">{user.refer_count}</p>
           </div>
         </div>
 
-        <div className="space-y-2">
-          <label className="text-xs font-medium text-slate-400">Your Personal Referral Link</label>
+        <div className="space-y-2.5">
+          <label className="text-xs font-semibold text-slate-600">Your Referral Link</label>
           <div className="flex flex-col sm:flex-row gap-2.5">
             <input
               type="text"
               readOnly
-              value={referLink}
-              className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-black/45 border border-white/10 font-mono text-xs sm:text-sm text-slate-200 focus:outline-none focus:border-cyan-400"
+              value={safeLink}
+              className="min-h-[46px] flex-1 rounded-xl border border-slate-200 bg-white px-3.5 font-mono text-xs text-slate-800 focus:outline-none"
             />
-            <button
-              type="button"
-              onClick={handleCopy}
-              className="min-h-[44px] px-4 inline-flex items-center justify-center gap-2 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer"
-            >
-              {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-              <span>{copied ? 'Copied' : 'Copy Link'}</span>
-            </button>
-            <a
-              href={shareUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="min-h-[44px] px-4 inline-flex items-center justify-center gap-2 rounded-xl bg-white/10 hover:bg-white/15 text-slate-100 text-sm font-semibold transition-colors whitespace-nowrap"
-            >
-              <Share2 className="w-4 h-4" />
-              <span>Share</span>
-            </a>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={handleCopy}
+                className="inline-flex min-h-[46px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-800 transition hover:bg-slate-50"
+              >
+                {copied ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}
+                {copied ? 'Copied' : 'Copy'}
+              </button>
+              <button
+                type="button"
+                onClick={handleShare}
+                className="inline-flex min-h-[46px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700"
+              >
+                <Share2 className="h-4 w-4" />
+                Share
+              </button>
+            </div>
           </div>
         </div>
 
-        <p className="text-xs text-slate-400 leading-relaxed">
-          Retention rule: if a referred user leaves a required channel within {leaveWindowHours} hours of joining, ₹{leavePenalty} is deducted from your balance (or settled automatically from future credits if balance is ₹0).
-        </p>
+        <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50/80 p-3.5 text-xs text-amber-900">
+          <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
+          <span>
+            <strong>Retention rule:</strong> If a referred friend leaves an official channel within{' '}
+            <span className="font-mono font-semibold">{config.leave_window_hours} hours</span>, a{' '}
+            <span className="font-mono font-semibold">₹{config.leave_penalty}</span> adjustment applies to keep the Live Funds pool healthy.
+          </span>
+        </div>
       </div>
 
-      {/* Two-column lists on desktop */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <section className="rounded-2xl bg-[#0c101b] border border-white/10 p-5 space-y-4">
-          <div className="flex items-center gap-2">
-            <Users className="w-4 h-4 text-cyan-300" />
-            <h2 className="text-base font-semibold text-slate-100">Your Referrals</h2>
+      {/* Invites / Leaderboard Switch */}
+      <div className="app-card p-5 space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <div className="inline-flex rounded-xl bg-slate-100 p-1">
+            <button
+              type="button"
+              onClick={() => setSubView('invites')}
+              className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-semibold transition ${
+                subView === 'invites' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Users className="h-3.5 w-3.5" />
+              My Invites ({referrals.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubView('leaderboard')}
+              className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-semibold transition ${
+                subView === 'leaderboard' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Trophy className="h-3.5 w-3.5" />
+              Top Referrers
+            </button>
           </div>
+        </div>
 
-          {loading ? (
-            <p className="text-sm text-slate-500 py-4">Loading referrals...</p>
-          ) : referrals.length === 0 ? (
-            <p className="text-sm text-slate-500 py-4">No referrals yet. Share your link to start earning.</p>
+        {subView === 'invites' ? (
+          referrals.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-200 py-8 text-center">
+              <Users className="h-7 w-7 text-slate-300 mx-auto" />
+              <p className="mt-2 text-sm font-semibold text-slate-700">No invites yet</p>
+              <p className="text-xs text-slate-500 mt-0.5">Share your link above to earn ₹{config.refer_bonus} per verified friend.</p>
+            </div>
           ) : (
-            <div className="divide-y divide-white/8">
+            <div className="divide-y divide-slate-100">
               {referrals.map((r) => (
-                <div key={r.tg_id} className="py-3 flex items-center justify-between gap-3">
+                <div key={r.tg_id} className="flex items-center justify-between gap-3 py-3">
                   <div className="min-w-0">
-                    <p className="text-sm font-medium text-slate-100 truncate">
-                      {r.first_name || `Member ${r.tg_id}`}
+                    <p className="truncate text-sm font-semibold text-slate-900">
+                      {r.first_name || r.username || `User ${String(r.tg_id).slice(-4)}`}
                     </p>
-                    <p className="text-xs font-mono text-slate-500">
-                      ID {r.tg_id} · {new Date(r.joined_at).toLocaleDateString()}
+                    <p className="text-xs text-slate-500 font-mono">
+                      {r.username ? `@${r.username}` : `ID ${r.tg_id}`}
                     </p>
                   </div>
                   <span
-                    className={`text-xs font-medium shrink-0 ${
-                      r.device_verified ? 'text-emerald-400' : 'text-amber-300'
+                    className={`inline-flex items-center gap-1 text-xs font-semibold ${
+                      r.device_verified ? 'text-emerald-600' : 'text-amber-600'
                     }`}
                   >
+                    <UserCheck className="h-3.5 w-3.5" />
                     {r.device_verified ? 'Verified' : 'Pending'}
                   </span>
                 </div>
               ))}
             </div>
-          )}
-        </section>
-
-        <section className="rounded-2xl bg-[#0c101b] border border-white/10 p-5 space-y-4">
-          <div className="flex items-center gap-2">
-            <Trophy className="w-4 h-4 text-fuchsia-300" />
-            <h2 className="text-base font-semibold text-slate-100">Top Leaderboard</h2>
-          </div>
-
-          {loading ? (
-            <p className="text-sm text-slate-500 py-4">Loading leaderboard...</p>
-          ) : (
-            <div className="divide-y divide-white/8">
-              {leaderboard.map((entry, idx) => (
-                <div key={entry.tg_id} className="py-3 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span className="font-mono tabular-nums text-xs text-slate-500 w-5">
-                      #{idx + 1}
-                    </span>
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-slate-100 truncate">
-                        {entry.first_name || `Member ${entry.tg_id}`}
-                      </p>
-                      <p className="text-xs text-slate-500 truncate">
-                        {entry.username ? `@${entry.username}` : `ID ${entry.tg_id}`}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="text-right font-mono tabular-nums shrink-0">
-                    <p className="text-sm font-semibold text-cyan-300">{entry.refer_count} refs</p>
-                    <p className="text-xs text-slate-500">₹{entry.total_earned}</p>
+          )
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {leaderboard.map((entry, idx) => (
+              <div key={entry.tg_id} className="flex items-center justify-between gap-3 py-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <span
+                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full font-mono text-xs font-bold ${
+                      idx === 0
+                        ? 'bg-amber-100 text-amber-800'
+                        : idx === 1
+                          ? 'bg-slate-200 text-slate-700'
+                          : idx === 2
+                            ? 'bg-orange-100 text-orange-800'
+                            : 'bg-slate-100 text-slate-500'
+                    }`}
+                  >
+                    {idx + 1}
+                  </span>
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-semibold text-slate-900">
+                      {entry.first_name || entry.username || `User ${String(entry.tg_id).slice(-4)}`}
+                    </p>
+                    <p className="text-xs text-slate-500 font-mono">₹{entry.total_earned} earned</p>
                   </div>
                 </div>
-              ))}
-            </div>
-          )}
-        </section>
+                <span className="font-mono text-sm font-bold text-blue-700 tabular-nums">
+                  {entry.refer_count} refers
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
-}
+};

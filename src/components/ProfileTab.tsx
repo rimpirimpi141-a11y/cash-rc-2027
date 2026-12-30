@@ -1,168 +1,156 @@
-import { Check, ChevronDown, ChevronUp, Copy, Eye, EyeOff, ShieldCheck } from 'lucide-react';
-import { useState } from 'react';
-import type { SurveyData, UserProfile, WithdrawalRecord } from '../types';
+import React, { useState } from 'react';
+import {
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+  Eye,
+  EyeOff,
+  ShieldCheck,
+  User,
+  XCircle,
+} from 'lucide-react';
+import type { AppConfig, SurveyData, UserProfile, WithdrawalRecord } from '../types';
 
 interface ProfileTabProps {
   user: UserProfile;
-  withdrawals: WithdrawalRecord[];
+  config: AppConfig;
   survey: SurveyData | null;
+  withdrawals: WithdrawalRecord[];
+  onToast: (msg: string, tone?: 'success' | 'error') => void;
 }
 
-export function ProfileTab({ user, withdrawals, survey }: ProfileTabProps) {
+export const ProfileTab: React.FC<ProfileTabProps> = ({
+  user,
+  config,
+  survey,
+  withdrawals,
+  onToast,
+}) => {
   const [expandedId, setExpandedId] = useState<number | null>(null);
-  const [revealedIds, setRevealedIds] = useState<Record<number, boolean>>({});
   const [copiedId, setCopiedId] = useState<number | null>(null);
 
   const handleCopy = async (id: number, code: string) => {
     try {
       await navigator.clipboard.writeText(code);
       setCopiedId(id);
-      window.setTimeout(() => setCopiedId(null), 1600);
+      onToast('Code copied!');
+      setTimeout(() => setCopiedId(null), 1800);
     } catch {
-      setCopiedId(null);
+      onToast('Could not copy code', 'error');
     }
   };
 
   return (
-    <div className="space-y-6 animate-rise">
-      <div>
-        <h1 className="text-3xl font-bold tracking-tight text-slate-100">Profile</h1>
-        <p className="mt-1 text-sm text-slate-400">
-          Verified account summary, masked withdrawal history, and 2027 goals.
-        </p>
-      </div>
-
-      {/* Account Summary */}
-      <div className="rgb-frame p-6 space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="text-xl font-bold text-slate-100">
-              {user.first_name || 'Member'}
+    <div className="space-y-5 animate-rise">
+      {/* Identity Card */}
+      <div className="app-card p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-4 min-w-0">
+          <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-500 to-blue-600 text-white font-display text-xl font-bold shadow-sm">
+            {(user.first_name || user.username || 'U').slice(0, 1).toUpperCase()}
+          </div>
+          <div className="min-w-0">
+            <h2 className="truncate text-xl font-bold text-slate-900">
+              {user.first_name || user.username || 'Member'}
             </h2>
-            <p className="text-xs font-mono text-slate-400 mt-0.5">
-              TG ID {user.tg_id}
-              {user.username ? ` · @${user.username}` : ''}
-              {user.is_admin ? ' · Administrator' : ''}
+            <p className="text-xs text-slate-500 font-mono truncate">
+              {user.username ? `@${user.username} • ` : ''}ID {user.tg_id}
             </p>
           </div>
-          <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-400">
-            <ShieldCheck className="w-4 h-4" />
-            <span>{user.device_verified ? 'Device Verified' : 'Verification Pending'}</span>
-          </div>
         </div>
-
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-4 border-t border-white/8">
-          <div>
-            <p className="text-xs text-slate-400">Balance</p>
-            <p className="font-mono tabular-nums text-xl font-bold text-white">₹{user.balance}</p>
-          </div>
-          <div>
-            <p className="text-xs text-slate-400">Total Earned</p>
-            <p className="font-mono tabular-nums text-xl font-bold text-emerald-300">₹{user.total_earned}</p>
-          </div>
-          <div>
-            <p className="text-xs text-slate-400">Total Withdrawn</p>
-            <p className="font-mono tabular-nums text-xl font-bold text-cyan-300">₹{user.total_withdrawn}</p>
-          </div>
-          <div>
-            <p className="text-xs text-slate-400">Referrals</p>
-            <p className="font-mono tabular-nums text-xl font-bold text-fuchsia-300">{user.refer_count}</p>
-          </div>
-        </div>
+        <span
+          className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold ${
+            !config.device_verify_enabled || user.device_verified
+              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+              : 'bg-amber-50 text-amber-700 border border-amber-200'
+          }`}
+        >
+          <ShieldCheck className="h-3.5 w-3.5" />
+          {!config.device_verify_enabled || user.device_verified ? 'Device Verified' : 'Verification Pending'}
+        </span>
       </div>
 
-      {/* Masked Withdrawal History with Post-Claim Receipt Breakdown */}
-      <section className="rounded-2xl bg-[#0c101b] border border-white/10 p-5 sm:p-6 space-y-4">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-lg font-semibold text-slate-100">Withdrawal History</h2>
-          <span className="text-xs text-slate-500 font-mono tabular-nums">
-            {withdrawals.length} records
-          </span>
+      {/* Lifetime Stats */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        {[
+          { label: 'Balance', value: `₹${user.balance}`, color: 'text-emerald-700' },
+          { label: 'Total Earned', value: `₹${user.total_earned}`, color: 'text-slate-900' },
+          { label: 'Withdrawn', value: `₹${user.total_withdrawn}`, color: 'text-blue-700' },
+          { label: 'Referrals', value: String(user.refer_count), color: 'text-violet-700' },
+        ].map((stat) => (
+          <div key={stat.label} className="app-card p-4">
+            <p className="text-xs font-medium text-slate-500">{stat.label}</p>
+            <p className={`mt-1 font-mono text-2xl font-bold tabular-nums ${stat.color}`}>
+              {stat.value}
+            </p>
+          </div>
+        ))}
+      </div>
+
+      {user.pending_penalty > 0 && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
+          Pending channel-leave adjustment: <strong className="font-mono">₹{user.pending_penalty}</strong>. Future bonus or referral credits automatically settle this first.
+        </div>
+      )}
+
+      {/* Withdrawal History */}
+      <div className="app-card p-5 space-y-4">
+        <div className="flex items-center gap-2">
+          <User className="h-4 w-4 text-blue-600" />
+          <h3 className="text-base font-bold text-slate-900">Withdrawal History</h3>
         </div>
 
         {withdrawals.length === 0 ? (
-          <p className="text-sm text-slate-500 py-4">
-            No completed withdrawals yet. Approved receipts appear here with masked references.
-          </p>
+          <p className="text-sm text-slate-500 py-4 text-center">No payout records yet.</p>
         ) : (
-          <div className="divide-y divide-white/8">
+          <div className="divide-y divide-slate-100">
             {withdrawals.map((w) => {
-              const isOpen = expandedId === w.id;
-              const isRevealed = Boolean(revealedIds[w.id]);
+              const isApproved = w.status === 'approved' || w.status === 'completed';
+              const isRejected = w.status === 'rejected';
+              const open = expandedId === w.id;
               return (
-                <div key={w.id} className="py-3.5 space-y-3">
-                  <button
-                    type="button"
-                    onClick={() => setExpandedId(isOpen ? null : w.id)}
-                    className="w-full flex items-center justify-between gap-3 text-left cursor-pointer min-h-[44px]"
-                  >
-                    <div className="min-w-0">
-                      <p className="font-mono tabular-nums text-sm font-semibold text-slate-100">
-                        {w.masked_code}
-                        <span className="ml-2 text-xs font-sans font-normal text-emerald-400">
-                          Approved
-                        </span>
-                      </p>
-                      <p className="text-xs text-slate-400 mt-0.5">
-                        {new Date(w.created_at).toLocaleString()}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-3 shrink-0">
-                      <span className="font-mono tabular-nums text-sm font-semibold text-cyan-300">
-                        ₹{w.net_rc_value} code
-                      </span>
-                      {isOpen ? (
-                        <ChevronUp className="w-4 h-4 text-slate-500" />
+                <div key={w.id} className="py-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {isApproved ? (
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                      ) : isRejected ? (
+                        <XCircle className="h-4 w-4 shrink-0 text-rose-600" />
                       ) : (
-                        <ChevronDown className="w-4 h-4 text-slate-500" />
+                        <Clock className="h-4 w-4 shrink-0 text-amber-600" />
                       )}
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-slate-900 font-mono tabular-nums">
+                          ₹{w.gross_amount} — {isApproved ? w.masked_code : isRejected ? 'Refunded' : 'Pending Review'}
+                        </p>
+                        <p className="text-xs text-slate-500">
+                          {new Date(w.created_at).toLocaleDateString('en-IN', { dateStyle: 'medium' })}
+                        </p>
+                      </div>
                     </div>
-                  </button>
+                    {isApproved && (
+                      <button
+                        type="button"
+                        onClick={() => setExpandedId(open ? null : w.id)}
+                        className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        {open ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                        {open ? 'Hide' : 'Receipt'}
+                      </button>
+                    )}
+                  </div>
 
-                  {isOpen && (
-                    <div className="rounded-xl bg-black/40 border border-white/10 p-4 space-y-3">
-                      <div className="grid grid-cols-3 gap-2 text-xs">
-                        <div>
-                          <p className="text-slate-400">Requested</p>
-                          <p className="font-mono tabular-nums font-semibold text-slate-100 mt-0.5">
-                            ₹{w.gross_amount}
-                          </p>
-                        </div>
-                        <div>
-                          <p className="text-slate-400">Tax / Fee</p>
-                          <p className="font-mono tabular-nums font-semibold text-amber-300 mt-0.5">
-                            -₹{w.fee_amount}
-                          </p>
-                        </div>
-                        <div>
-                          <p className="text-slate-400">Issued Value</p>
-                          <p className="font-mono tabular-nums font-semibold text-emerald-300 mt-0.5">
-                            ₹{w.net_rc_value}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/8">
-                        <code className="flex-1 min-w-[140px] font-mono text-xs sm:text-sm text-emerald-300">
-                          {isRevealed ? w.rc_code : w.masked_code}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => setRevealedIds((p) => ({ ...p, [w.id]: !p[w.id] }))}
-                          className="min-h-[36px] px-2.5 inline-flex items-center gap-1 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-slate-200 cursor-pointer"
-                        >
-                          {isRevealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                          <span>{isRevealed ? 'Hide' : 'Reveal'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleCopy(w.id, w.rc_code)}
-                          className="min-h-[36px] px-2.5 inline-flex items-center gap-1 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-xs font-semibold text-slate-950 cursor-pointer"
-                        >
-                          {copiedId === w.id ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                          <span>{copiedId === w.id ? 'Copied' : 'Copy'}</span>
-                        </button>
-                      </div>
+                  {isApproved && open && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/60 px-3 py-2.5">
+                      <code className="font-mono text-sm font-bold text-slate-900">{w.rc_code}</code>
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(w.id, w.rc_code)}
+                        className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700"
+                      >
+                        {copiedId === w.id ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                        {copiedId === w.id ? 'Copied' : 'Copy'}
+                      </button>
                     </div>
                   )}
                 </div>
@@ -170,28 +158,30 @@ export function ProfileTab({ user, withdrawals, survey }: ProfileTabProps) {
             })}
           </div>
         )}
-      </section>
+      </div>
 
-      {/* Saved 2027 Survey */}
+      {/* 2027 Survey Snapshot */}
       {survey && (
-        <section className="rounded-2xl bg-[#0c101b] border border-white/10 p-5 sm:p-6 space-y-3">
-          <h2 className="text-lg font-semibold text-slate-100">Your 2027 Survey Snapshot</h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+        <div className="app-card p-5 space-y-3">
+          <h3 className="text-base font-bold text-slate-900">Your 2027 Check-In Snapshot</h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
             {[
-              ['Top Goal', survey.q1],
-              ['Reward Plan', survey.q2],
-              ['2027 Tech Interest', survey.q3],
-              ['Drop Check-In', survey.q4],
-              ['2027 Motto', survey.q5],
-            ].map(([label, val]) => (
-              <div key={label} className="pb-2 border-b border-white/8">
-                <p className="text-xs text-slate-400">{label}</p>
-                <p className="text-slate-100 font-medium mt-0.5">{val || '—'}</p>
-              </div>
-            ))}
+              { label: '2027 Goal', value: survey.q1 },
+              { label: 'Favorite Reward', value: survey.q2 },
+              { label: 'Check-In Routine', value: survey.q3 },
+              { label: 'Invite Target', value: survey.q4 },
+              { label: 'Launch Readiness', value: survey.q5 },
+            ]
+              .filter((x) => x.value)
+              .map((item) => (
+                <div key={item.label} className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                  <p className="text-slate-500">{item.label}</p>
+                  <p className="font-semibold text-slate-900 mt-0.5">{item.value}</p>
+                </div>
+              ))}
           </div>
-        </section>
+        </div>
       )}
     </div>
   );
-}
+};

@@ -9,7 +9,8 @@ dotenv.config();
 
 const PORT = Number(process.env.PORT || 3000);
 const BOT_TOKEN = process.env.BOT_TOKEN || '';
-const BOT_USERNAME = process.env.BOT_USERNAME || 'CashRC2027Bot';
+const BOT_HANDLE = '@cashrc2027app';
+const BOT_USERNAME = (process.env.BOT_USERNAME || 'CashRC2027Bot').replace(/^@/, '');
 const DEFAULT_MINI_APP_URL = 'https://cashrc2027.ai.studio';
 const MINI_APP_URL = (process.env.MINI_APP_URL || process.env.TMA_URL || DEFAULT_MINI_APP_URL).trim().replace(/\/+$/, '');
 const ALLOWED_ORIGINS = new Set<string>([
@@ -32,7 +33,6 @@ const ADMIN_IDS = new Set(
 );
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
-// ==================== TYPES ====================
 type ForceStage = 'bot_start' | 'app_open';
 
 interface UserRec {
@@ -84,15 +84,6 @@ interface DeviceBindingRec {
   last_seen_at: number;
 }
 
-interface RcStockRec {
-  id: number;
-  code: string;
-  denomination: number;
-  status: 'unused' | 'claimed' | 'disabled';
-  claimed_by: number | null;
-  claimed_at: number | null;
-}
-
 interface WithdrawalRec {
   id: number;
   tg_id: number;
@@ -114,44 +105,8 @@ interface GiftcodeRec {
   is_active: number;
 }
 
-interface BroadcastJobRec {
-  id: number;
-  created_by: number;
-  payload_html: string;
-  status: 'queued' | 'running' | 'completed' | 'paused' | 'failed';
-  total_users: number;
-  sent_count: number;
-  failed_count: number;
-  cursor_tg_id: number;
-  created_at: number;
-  updated_at: number;
-}
-
-interface AuditLogRec {
-  id: number;
-  event_type: string;
-  tg_id: number | null;
-  meta_json: string;
-  created_at: number;
-}
-
-// ==================== HELPERS ====================
 function sha256Hex(input: string): string {
   return crypto.createHash('sha256').update(input).digest('hex');
-}
-
-function maskRcCode(code: string): string {
-  const cleaned = code.trim();
-  return cleaned.length <= 5 ? `***${cleaned}` : `***${cleaned.slice(-5)}`;
-}
-
-function isSafeExternalUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:' || parsed.protocol === 'tg:';
-  } catch {
-    return false;
-  }
 }
 
 function signPreviewToken(tgId: number): string {
@@ -166,18 +121,19 @@ function verifyPreviewToken(token: string): number | null {
   const payload = `${parts[0]}.${parts[1]}`;
   const expected = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('hex');
   if (parts[2].length !== expected.length) return null;
-  const ok = crypto.timingSafeEqual(Buffer.from(parts[2]), Buffer.from(expected));
-  if (!ok) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(parts[2]), Buffer.from(expected))) return null;
   const tgId = Number(parts[0]);
   return Number.isSafeInteger(tgId) && tgId > 0 ? tgId : null;
 }
 
-function verifyTelegramInitData(initData: string, token: string): { ok: boolean; user?: { id: number; first_name?: string; username?: string }; error?: string } {
+function verifyTelegramInitData(
+  initData: string,
+  token: string,
+): { ok: boolean; user?: { id: number; first_name?: string; username?: string }; error?: string } {
   if (!initData || !token) return { ok: false, error: 'Missing initData or BOT_TOKEN' };
   const params = new URLSearchParams(initData);
   const hash = params.get('hash');
   if (!hash || !/^[a-fA-F0-9]{64}$/.test(hash)) return { ok: false, error: 'Invalid hash' };
-
   const pairs: string[] = [];
   params.forEach((v, k) => {
     if (k !== 'hash') pairs.push(`${k}=${v}`);
@@ -198,20 +154,21 @@ function verifyTelegramInitData(initData: string, token: string): { ok: boolean;
   }
 }
 
-// ==================== IN-MEMORY D1-PARITY STORE (PREVIEW) ====================
+// In-memory preview state mirroring D1 schema (migrations/0001_init.sql)
 const now0 = Date.now();
-
 const settings = {
   signup_bonus: 3,
   refer_bonus: 4,
-  min_withdraw: 15,
-  withdraw_fee: 5,
+  bonus_amount: 1,
+  bonus_cooldown_hours: 24,
+  min_withdraw: 10,
+  withdraw_amount: 10,
+  withdraw_fee: 0,
   net_rc_value: 10,
   leave_penalty: 1,
   leave_window_hours: 30,
   device_verify_enabled: true,
-  logs_channel_id: '-1002027990112',
-  total_funds: 2500,
+  total_funds: 650,
   maintenance_mode: false,
 };
 
@@ -219,91 +176,46 @@ const users = new Map<number, UserRec>();
 const deviceBindings = new Map<string, DeviceBindingRec>();
 const forceChannels: ForceChannelRec[] = [];
 const channelJoins: ChannelJoinRec[] = [];
-const rcStock: RcStockRec[] = [];
 const withdrawals: WithdrawalRec[] = [];
 const giftcodes = new Map<string, GiftcodeRec>();
-const giftcodeClaims = new Set<string>(); // `${code}:${tgId}`
+const giftcodeClaims = new Set<string>();
 const surveyResponses = new Map<number, { q1: string; q2: string; q3: string; q4: string; q5: string; completed_at: number }>();
-const broadcastJobs: BroadcastJobRec[] = [];
-const auditLogs: AuditLogRec[] = [];
+const bonusLastClaim = new Map<number, number>();
 const signupBonusGranted = new Set<number>();
 
 let nextChId = 1;
 let nextJoinId = 1;
-let nextStockId = 1;
 let nextWithdrawalId = 1;
-let nextJobId = 1;
-let nextAuditId = 1;
 
-function addAudit(event_type: string, tg_id: number | null, meta: Record<string, unknown> = {}) {
-  auditLogs.unshift({
-    id: nextAuditId++,
-    event_type,
-    tg_id,
-    meta_json: JSON.stringify(meta),
-    created_at: Date.now(),
-  });
-  if (auditLogs.length > 200) auditLogs.pop();
-}
-
-// Seed realistic initial state matching migrations/0001_init.sql schema
-function seedPreviewState() {
-  const admin: UserRec = {
-    tg_id: 8838351233,
-    username: 'cashrc_admin',
-    first_name: 'Admin 2027',
-    referrer_id: null,
-    balance: 27,
-    pending_penalty: 0,
-    total_earned: 42,
-    total_withdrawn: 15,
-    refer_count: 6,
-    device_hash: null,
-    device_verified: 0,
-    device_verified_at: null,
-    survey_completed: 0,
-    is_banned: 0,
-    joined_at: now0 - 86400 * 1000 * 12,
-    updated_at: now0,
-  };
-  users.set(admin.tg_id, admin);
-  signupBonusGranted.add(admin.tg_id);
-
+function seedPreview() {
   const memberSeeds: Array<[number, string, string, number, number, number, number]> = [
-    [701204118, 'arjun_k', 'Arjun', 19, 34, 15, 5],
-    [702819442, 'priya_dev', 'Priya', 15, 30, 15, 4],
-    [703991205, 'rohan_x', 'Rohan', 11, 26, 15, 3],
+    [8838351233, 'cashrc_member', 'Aarav', 14, 24, 10, 4],
+    [701204118, 'arjun_k', 'Arjun', 12, 22, 10, 5],
+    [702819442, 'priya_dev', 'Priya', 10, 20, 10, 4],
+    [703991205, 'rohan_x', 'Rohan', 8, 18, 10, 3],
     [704112890, 'neha_s', 'Neha', 7, 7, 0, 1],
-    [705440912, 'kabir_m', 'Kabir', 3, 3, 0, 0],
   ];
+
   for (const [tg_id, username, first_name, balance, total_earned, total_withdrawn, refer_count] of memberSeeds) {
     users.set(tg_id, {
       tg_id,
       username,
       first_name,
-      referrer_id: 8838351233,
+      referrer_id: tg_id === 8838351233 ? null : 8838351233,
       balance,
       pending_penalty: 0,
       total_earned,
       total_withdrawn,
       refer_count,
-      device_hash: sha256Hex(`seed-device-${tg_id}`),
-      device_verified: 1,
-      device_verified_at: now0 - 86400 * 1000 * 3,
-      survey_completed: 1,
+      device_hash: tg_id === 8838351233 ? null : sha256Hex(`seed-device-${tg_id}`),
+      device_verified: tg_id === 8838351233 ? 0 : 1,
+      device_verified_at: tg_id === 8838351233 ? null : now0 - 86400 * 1000 * 2,
+      survey_completed: tg_id === 8838351233 ? 0 : 1,
       is_banned: 0,
       joined_at: now0 - 86400 * 1000 * 5,
       updated_at: now0,
     });
     signupBonusGranted.add(tg_id);
-    channelJoins.push({
-      id: nextJoinId++,
-      tg_id,
-      chat_id: '@cashrc2027_updates',
-      joined_at: now0 - 3600 * 1000 * 6,
-      left_at: null,
-      penalty_applied: 0,
-    });
   }
 
   forceChannels.push(
@@ -312,28 +224,6 @@ function seedPreviewState() {
       chat_id: '@cashrc2027_updates',
       title: 'CASH RC 2027 Official',
       invite_link: 'https://t.me/cashrc2027_updates',
-      stage: 'bot_start',
-      is_active: 1,
-      bot_is_admin: 1,
-      last_checked_at: now0,
-      created_at: now0 - 86400 * 1000 * 10,
-    },
-    {
-      id: nextChId++,
-      chat_id: '@cashrc2027_payouts',
-      title: 'Verified Payout Proofs',
-      invite_link: 'https://t.me/cashrc2027_payouts',
-      stage: 'bot_start',
-      is_active: 1,
-      bot_is_admin: 1,
-      last_checked_at: now0,
-      created_at: now0 - 86400 * 1000 * 10,
-    },
-    {
-      id: nextChId++,
-      chat_id: '@cashrc2027_arena',
-      title: 'New Year 2027 Arena',
-      invite_link: 'https://t.me/cashrc2027_arena',
       stage: 'app_open',
       is_active: 1,
       bot_is_admin: 1,
@@ -343,7 +233,7 @@ function seedPreviewState() {
     {
       id: nextChId++,
       chat_id: '@cashrc2027_drops',
-      title: 'Daily Giftcode Drops',
+      title: 'Daily Gift Code Drops',
       invite_link: 'https://t.me/cashrc2027_drops',
       stage: 'app_open',
       is_active: 1,
@@ -353,34 +243,13 @@ function seedPreviewState() {
     },
   );
 
-  // Sample unused ₹10 Play Store codes (replace in Admin Panel -> RC Stock for production)
-  const sampleCodes = [
-    'PLAY-2027-9K4M-27828',
-    'PLAY-2027-3R7P-84129',
-    'PLAY-2027-6W2N-51904',
-    'PLAY-2027-8T5Q-33617',
-    'PLAY-2027-4J9X-70245',
-    'PLAY-2027-2V6L-61893',
-  ];
-  for (const code of sampleCodes) {
-    rcStock.push({
-      id: nextStockId++,
-      code,
-      denomination: 10,
-      status: 'unused',
-      claimed_by: null,
-      claimed_at: null,
-    });
-  }
-
-  // One historical masked payout example for Admin account
   withdrawals.push({
     id: nextWithdrawalId++,
     tg_id: 8838351233,
-    gross_amount: 15,
-    fee_amount: 5,
+    gross_amount: 10,
+    fee_amount: 0,
     net_rc_value: 10,
-    rc_code: 'PLAY-2026-1A8Z-27828',
+    rc_code: 'PLAY-2027-1A8Z-27828',
     masked_code: '***27828',
     status: 'approved',
     created_at: now0 - 86400 * 1000 * 2,
@@ -402,38 +271,30 @@ function seedPreviewState() {
     expires_at: now0 + 86400 * 1000 * 15,
     is_active: 1,
   });
-
-  broadcastJobs.push({
-    id: nextJobId++,
-    created_by: 8838351233,
-    payload_html: '<b>Happy New Year 2027!</b> Open CASH RC 2027 to claim your giftcode.',
-    status: 'completed',
-    total_users: 6,
-    sent_count: 6,
-    failed_count: 0,
-    cursor_tg_id: 8838351233,
-    created_at: now0 - 3600 * 1000 * 4,
-    updated_at: now0 - 3600 * 1000 * 3.9,
-  });
-
-  addAudit('withdrawal_approved', 8838351233, { gross: 15, fee: 5, net: 10, masked_code: '***27828' });
-  addAudit('device_verified', 701204118, { device_hash_prefix: 'a8f19c2201be' });
-  addAudit('signup_bonus_credited', 705440912, { amount: 3 });
 }
 
-seedPreviewState();
+seedPreview();
 
 function getMissingAppOpenChannels(tgId: number): ForceChannelRec[] {
-  const active = forceChannels.filter((c) => c.stage === 'app_open' && c.is_active === 1 && c.bot_is_admin === 1);
-  return active.filter((ch) => {
-    const join = channelJoins.find((j) => j.tg_id === tgId && j.chat_id === ch.chat_id && j.left_at === null);
-    return !join;
-  });
+  return forceChannels
+    .filter((c) => c.stage === 'app_open' && c.is_active === 1 && c.bot_is_admin === 1)
+    .filter((ch) => !channelJoins.some((j) => j.tg_id === tgId && j.chat_id === ch.chat_id && j.left_at === null));
 }
 
-function creditWithPenaltySettlement(user: UserRec, grossCredit: number): { netAdded: number; settled: number } {
-  const settled = Math.min(user.pending_penalty, grossCredit);
-  const netAdded = grossCredit - settled;
+function getBonusStatus(tgId: number) {
+  const last = bonusLastClaim.get(tgId) || 0;
+  const nextAvailableAt = last > 0 ? last + settings.bonus_cooldown_hours * 3600 * 1000 : 0;
+  return {
+    canClaim: Date.now() >= nextAvailableAt,
+    amount: settings.bonus_amount,
+    cooldownHours: settings.bonus_cooldown_hours,
+    nextAvailableAt,
+  };
+}
+
+function creditWithPenalty(user: UserRec, gross: number) {
+  const settled = Math.min(user.pending_penalty, gross);
+  const netAdded = gross - settled;
   user.pending_penalty = Math.max(0, user.pending_penalty - settled);
   user.balance += netAdded;
   user.total_earned += netAdded;
@@ -441,31 +302,8 @@ function creditWithPenaltySettlement(user: UserRec, grossCredit: number): { netA
   return { netAdded, settled };
 }
 
-function creditSignupBonusOnce(user: UserRec) {
-  if (signupBonusGranted.has(user.tg_id)) return;
-  signupBonusGranted.add(user.tg_id);
-  creditWithPenaltySettlement(user, settings.signup_bonus);
-  addAudit('signup_bonus_credited', user.tg_id, { amount: settings.signup_bonus });
-
-  if (user.referrer_id && user.referrer_id !== user.tg_id) {
-    const ref = users.get(user.referrer_id);
-    if (ref && !ref.is_banned) {
-      const { netAdded, settled } = creditWithPenaltySettlement(ref, settings.refer_bonus);
-      ref.refer_count += 1;
-      addAudit('referral_bonus_credited', ref.tg_id, {
-        referred_tg_id: user.tg_id,
-        gross: settings.refer_bonus,
-        netAdded,
-        settled,
-      });
-    }
-  }
-}
-
-// ==================== EXPRESS APP ====================
 interface AuthedRequest extends Request {
   tgId?: number;
-  isAdmin?: boolean;
 }
 
 const app = express();
@@ -492,26 +330,23 @@ api.use((req: Request, res: Response, next: NextFunction) => {
 api.get('/health', (_req, res) => {
   res.json({
     ok: true,
-    missingTables: [],
     runtime: 'node-preview-d1-parity',
+    bot_handle: BOT_HANDLE,
     mini_app_url: MINI_APP_URL,
-    allowed_origins: Array.from(ALLOWED_ORIGINS),
   });
 });
 
 api.post('/auth/verify', (req: Request, res: Response) => {
-  const { initData, deviceFingerprint, previewTgId, previewName, referrerId } = (req.body || {}) as {
+  const { initData, deviceFingerprint, previewTgId, previewName } = (req.body || {}) as {
     initData?: string;
     deviceFingerprint?: string;
     previewTgId?: number;
     previewName?: string;
-    referrerId?: number | null;
   };
 
-  let tgId: number | null = null;
+  let tgId: number;
   let firstName = 'Member';
   let username: string | null = null;
-  let verifiedVia = 'preview';
 
   if (initData && BOT_TOKEN) {
     const v = verifyTelegramInitData(initData, BOT_TOKEN);
@@ -522,13 +357,11 @@ api.post('/auth/verify', (req: Request, res: Response) => {
     tgId = v.user.id;
     firstName = v.user.first_name || 'Member';
     username = v.user.username || null;
-    verifiedVia = 'telegram_hmac';
   } else {
-    // AI Studio interactive preview session (issues server-signed Bearer token)
     const candidate = Number(previewTgId || 8838351233);
     tgId = Number.isSafeInteger(candidate) && candidate > 0 ? candidate : 8838351233;
-    firstName = previewName?.trim() || (tgId === 8838351233 ? 'Admin 2027' : `Player ${String(tgId).slice(-4)}`);
-    username = tgId === 8838351233 ? 'cashrc_admin' : `member_${String(tgId).slice(-4)}`;
+    firstName = previewName?.trim() || (tgId === 8838351233 ? 'Aarav' : `Player ${String(tgId).slice(-4)}`);
+    username = tgId === 8838351233 ? 'cashrc_member' : `member_${String(tgId).slice(-4)}`;
   }
 
   let user = users.get(tgId);
@@ -538,7 +371,7 @@ api.post('/auth/verify', (req: Request, res: Response) => {
       tg_id: tgId,
       username,
       first_name: firstName,
-      referrer_id: referrerId && users.has(referrerId) && referrerId !== tgId ? referrerId : null,
+      referrer_id: null,
       balance: 0,
       pending_penalty: 0,
       total_earned: 0,
@@ -567,55 +400,35 @@ api.post('/auth/verify', (req: Request, res: Response) => {
   };
 
   if (deviceFingerprint && deviceFingerprint.trim().length >= 8) {
-    if (!settings.device_verify_enabled) {
+    const hash = sha256Hex(deviceFingerprint.trim());
+    const existing = deviceBindings.get(hash);
+    if (existing && existing.primary_tg_id !== tgId) {
+      existing.flagged = 1;
+      existing.last_seen_at = now;
+      deviceStatus = { ok: false, status: 'flagged', error: 'This device is already linked to another account.' };
+    } else {
+      deviceBindings.set(hash, {
+        device_hash: hash,
+        primary_tg_id: tgId,
+        flagged: 0,
+        user_agent_hash: sha256Hex(String(req.headers['user-agent'] || 'unknown')),
+        created_at: existing?.created_at || now,
+        last_seen_at: now,
+      });
+      user.device_hash = hash;
       user.device_verified = 1;
       user.device_verified_at = now;
-      deviceStatus = { ok: true, status: 'bypassed' };
-    } else {
-      const deviceHash = sha256Hex(deviceFingerprint.trim());
-      const uaHash = sha256Hex(String(req.headers['user-agent'] || 'unknown'));
-      const existing = deviceBindings.get(deviceHash);
-
-      if (existing && existing.primary_tg_id !== tgId) {
-        existing.flagged = 1;
-        existing.last_seen_at = now;
-        addAudit('device_flagged_duplicate', tgId, {
-          device_hash_prefix: deviceHash.slice(0, 12),
-          primary_tg_id: existing.primary_tg_id,
-        });
-        deviceStatus = {
-          ok: false,
-          status: 'flagged',
-          error: 'This device is already linked to another account. One account per device is enforced.',
-        };
-      } else {
-        deviceBindings.set(deviceHash, {
-          device_hash: deviceHash,
-          primary_tg_id: tgId,
-          flagged: 0,
-          user_agent_hash: uaHash,
-          created_at: existing?.created_at || now,
-          last_seen_at: now,
-        });
-        if (!existing) {
-          addAudit('device_verified', tgId, { device_hash_prefix: deviceHash.slice(0, 12) });
-        }
-        user.device_hash = deviceHash;
-        user.device_verified = 1;
-        user.device_verified_at = now;
-        user.updated_at = now;
-        deviceStatus = { ok: true, status: 'verified' };
-        if (channelsPassed) creditSignupBonusOnce(user);
+      deviceStatus = { ok: true, status: 'verified' };
+      if (channelsPassed && !signupBonusGranted.has(user.tg_id)) {
+        signupBonusGranted.add(user.tg_id);
+        creditWithPenalty(user, settings.signup_bonus);
       }
     }
   }
 
-  const sessionToken = signPreviewToken(tgId);
-
   res.json({
     ok: true,
-    verified_via: verifiedVia,
-    session_token: sessionToken,
+    session_token: signPreviewToken(tgId),
     user: {
       tg_id: user.tg_id,
       username: user.username,
@@ -627,7 +440,6 @@ api.post('/auth/verify', (req: Request, res: Response) => {
       refer_count: user.refer_count,
       device_verified: Boolean(user.device_verified),
       survey_completed: Boolean(user.survey_completed),
-      is_admin: ADMIN_IDS.has(user.tg_id),
       refer_link: `https://t.me/${BOT_USERNAME}?start=ref_${user.tg_id}`,
     },
     gate: {
@@ -641,11 +453,9 @@ api.post('/auth/verify', (req: Request, res: Response) => {
   });
 });
 
-// Auth middleware for protected routes
 api.use((req: AuthedRequest, res: Response, next: NextFunction) => {
   const initData = String(req.headers['x-telegram-init-data'] || '');
   const authHeader = String(req.headers.authorization || '');
-
   let tgId: number | null = null;
   if (initData && BOT_TOKEN) {
     const v = verifyTelegramInitData(initData, BOT_TOKEN);
@@ -653,26 +463,22 @@ api.use((req: AuthedRequest, res: Response, next: NextFunction) => {
   } else if (authHeader.startsWith('Bearer ')) {
     tgId = verifyPreviewToken(authHeader.slice(7));
   }
-
   if (!tgId) {
     res.status(401).json({ ok: false, error: 'Unauthorized session' });
     return;
   }
   const user = users.get(tgId);
   if (!user || user.is_banned) {
-    res.status(403).json({ ok: false, error: 'Account unavailable or suspended' });
+    res.status(403).json({ ok: false, error: 'Account unavailable' });
     return;
   }
   req.tgId = tgId;
-  req.isAdmin = ADMIN_IDS.has(tgId);
   next();
 });
 
 api.get('/me', (req: AuthedRequest, res: Response) => {
   const user = users.get(req.tgId!)!;
   const missing = getMissingAppOpenChannels(user.tg_id);
-  const myWithdrawals = withdrawals.filter((w) => w.tg_id === user.tg_id).sort((a, b) => b.id - a.id);
-
   res.json({
     ok: true,
     user: {
@@ -687,54 +493,63 @@ api.get('/me', (req: AuthedRequest, res: Response) => {
       device_verified: Boolean(user.device_verified),
       survey_completed: Boolean(user.survey_completed),
       joined_at: user.joined_at,
-      is_admin: Boolean(req.isAdmin),
       refer_link: `https://t.me/${BOT_USERNAME}?start=ref_${user.tg_id}`,
     },
     config: {
-      signup_bonus: settings.signup_bonus,
-      refer_bonus: settings.refer_bonus,
-      min_withdraw: settings.min_withdraw,
-      leave_penalty: settings.leave_penalty,
-      leave_window_hours: settings.leave_window_hours,
-      device_verify_enabled: settings.device_verify_enabled,
-      total_funds: settings.total_funds,
-      maintenance_mode: settings.maintenance_mode,
-      // Fee/tax breakdown intentionally omitted before withdrawal placement
+      ...settings,
+      bot_handle: BOT_HANDLE,
     },
+    bonus: getBonusStatus(user.tg_id),
     gate: {
       channels_passed: missing.length === 0,
       missing_channels: missing,
       device_verified: !settings.device_verify_enabled || Boolean(user.device_verified),
     },
     survey: surveyResponses.get(user.tg_id) || null,
-    withdrawals: myWithdrawals,
+    withdrawals: withdrawals.filter((w) => w.tg_id === user.tg_id).sort((a, b) => b.id - a.id),
   });
 });
 
-// Mark app_open channel joined & verify gate
 api.post('/channels/verify', (req: AuthedRequest, res: Response) => {
   const tgId = req.tgId!;
   const { joinChatId, confirmAll } = (req.body || {}) as { joinChatId?: string; confirmAll?: boolean };
   const now = Date.now();
-
   if (confirmAll) {
-    for (const ch of forceChannels.filter((c) => c.stage === 'app_open' && c.is_active === 1 && c.bot_is_admin === 1)) {
-      const existing = channelJoins.find((j) => j.tg_id === tgId && j.chat_id === ch.chat_id);
-      if (existing) existing.left_at = null;
+    for (const ch of forceChannels.filter((c) => c.stage === 'app_open' && c.is_active === 1)) {
+      const ex = channelJoins.find((j) => j.tg_id === tgId && j.chat_id === ch.chat_id);
+      if (ex) ex.left_at = null;
       else channelJoins.push({ id: nextJoinId++, tg_id: tgId, chat_id: ch.chat_id, joined_at: now, left_at: null, penalty_applied: 0 });
     }
   } else if (joinChatId) {
-    const existing = channelJoins.find((j) => j.tg_id === tgId && j.chat_id === joinChatId);
-    if (existing) existing.left_at = null;
+    const ex = channelJoins.find((j) => j.tg_id === tgId && j.chat_id === joinChatId);
+    if (ex) ex.left_at = null;
     else channelJoins.push({ id: nextJoinId++, tg_id: tgId, chat_id: joinChatId, joined_at: now, left_at: null, penalty_applied: 0 });
   }
-
   const missing = getMissingAppOpenChannels(tgId);
-  const user = users.get(tgId)!;
-  if (missing.length === 0 && (!settings.device_verify_enabled || user.device_verified)) {
-    creditSignupBonusOnce(user);
+  res.json({ ok: true, passed: missing.length === 0, missing_channels: missing });
+});
+
+api.post('/bonus/claim', (req: AuthedRequest, res: Response) => {
+  const user = users.get(req.tgId!)!;
+  if (settings.device_verify_enabled && !user.device_verified) {
+    res.status(400).json({ ok: false, error: 'Complete Device Shield verification first.' });
+    return;
   }
-  res.json({ ok: true, passed: missing.length === 0, missing_channels: missing, balance: user.balance });
+  const status = getBonusStatus(user.tg_id);
+  if (!status.canClaim) {
+    res.status(400).json({ ok: false, error: 'Daily bonus is currently on cooldown.' });
+    return;
+  }
+  const now = Date.now();
+  bonusLastClaim.set(user.tg_id, now);
+  const { netAdded, settled } = creditWithPenalty(user, settings.bonus_amount);
+  res.json({
+    ok: true,
+    reward: netAdded,
+    penaltySettled: settled,
+    newBalance: user.balance,
+    nextAvailableAt: now + settings.bonus_cooldown_hours * 3600 * 1000,
+  });
 });
 
 api.post('/survey', (req: AuthedRequest, res: Response) => {
@@ -751,114 +566,72 @@ api.post('/survey', (req: AuthedRequest, res: Response) => {
   });
   const user = users.get(tgId)!;
   user.survey_completed = 1;
-  user.updated_at = Date.now();
-  addAudit('survey_completed', tgId, {});
   res.json({ ok: true });
 });
 
 api.post('/withdraw', (req: AuthedRequest, res: Response) => {
   const user = users.get(req.tgId!)!;
-  const missing = getMissingAppOpenChannels(user.tg_id);
-  if (missing.length > 0) {
-    res.status(403).json({ ok: false, error: 'Join all required channels first' });
-    return;
-  }
   if (settings.maintenance_mode) {
-    res.status(400).json({ ok: false, error: 'Withdrawals are paused for maintenance' });
+    res.status(400).json({ ok: false, error: 'Withdrawals are paused for maintenance.' });
     return;
   }
   if (settings.device_verify_enabled && !user.device_verified) {
-    res.status(400).json({ ok: false, error: 'Complete device verification first' });
+    res.status(400).json({ ok: false, error: 'Complete Device Shield verification first.' });
     return;
   }
-  if (user.balance < settings.min_withdraw) {
-    res.status(400).json({ ok: false, error: `Minimum withdrawal balance is ₹${settings.min_withdraw}` });
+  if (user.balance < settings.min_withdraw || user.balance < settings.withdraw_amount) {
+    res.status(400).json({ ok: false, error: `Minimum withdrawal balance is ₹${settings.withdraw_amount}.` });
+    return;
+  }
+  if (settings.total_funds < settings.net_rc_value) {
+    res.status(400).json({ ok: false, error: 'Live Funds pool is temporarily low.' });
     return;
   }
 
-  const stock = rcStock.find((s) => s.status === 'unused' && s.denomination === settings.net_rc_value);
-  if (!stock) {
-    res.status(400).json({ ok: false, error: 'Play Store redeem code stock is temporarily empty.' });
-    return;
-  }
+  user.balance -= settings.withdraw_amount;
+  user.total_withdrawn += settings.withdraw_amount;
+  settings.total_funds = Math.max(0, settings.total_funds - settings.net_rc_value);
 
-  const now = Date.now();
-  stock.status = 'claimed';
-  stock.claimed_by = user.tg_id;
-  stock.claimed_at = now;
-
-  user.balance -= settings.min_withdraw;
-  user.total_withdrawn += settings.min_withdraw;
-  user.updated_at = now;
-
-  const withdrawal: WithdrawalRec = {
+  const w: WithdrawalRec = {
     id: nextWithdrawalId++,
     tg_id: user.tg_id,
-    gross_amount: settings.min_withdraw,
+    gross_amount: settings.withdraw_amount,
     fee_amount: settings.withdraw_fee,
     net_rc_value: settings.net_rc_value,
-    rc_code: stock.code,
-    masked_code: maskRcCode(stock.code),
-    status: 'approved',
-    created_at: now,
+    rc_code: 'PENDING',
+    masked_code: 'PENDING',
+    status: 'pending',
+    created_at: Date.now(),
   };
-  withdrawals.push(withdrawal);
-  addAudit('withdrawal_approved', user.tg_id, {
-    gross: withdrawal.gross_amount,
-    fee: withdrawal.fee_amount,
-    net: withdrawal.net_rc_value,
-    masked_code: withdrawal.masked_code,
-  });
-
-  res.json({ ok: true, withdrawal, newBalance: user.balance });
+  withdrawals.push(w);
+  res.json({ ok: true, withdrawal: w, newBalance: user.balance, totalFunds: settings.total_funds });
 });
 
 api.post('/giftcode/redeem', (req: AuthedRequest, res: Response) => {
   const user = users.get(req.tgId!)!;
   const code = String(req.body?.code || '').trim().toUpperCase();
-  if (!code) {
-    res.status(400).json({ ok: false, error: 'Enter a giftcode' });
-    return;
-  }
   const gift = giftcodes.get(code);
   if (!gift || !gift.is_active) {
-    res.status(400).json({ ok: false, error: 'Giftcode is invalid or inactive' });
-    return;
-  }
-  if (gift.expires_at && gift.expires_at < Date.now()) {
-    res.status(400).json({ ok: false, error: 'Giftcode has expired' });
-    return;
-  }
-  if (gift.claimed_count >= gift.max_claims) {
-    res.status(400).json({ ok: false, error: 'Giftcode claim limit reached' });
+    res.status(400).json({ ok: false, error: 'Gift code is invalid or inactive' });
     return;
   }
   const key = `${code}:${user.tg_id}`;
   if (giftcodeClaims.has(key)) {
-    res.status(400).json({ ok: false, error: 'You already redeemed this giftcode' });
+    res.status(400).json({ ok: false, error: 'You already redeemed this gift code' });
     return;
   }
-
+  if (gift.claimed_count >= gift.max_claims) {
+    res.status(400).json({ ok: false, error: 'Gift code claim limit reached' });
+    return;
+  }
   gift.claimed_count += 1;
   giftcodeClaims.add(key);
-  const { netAdded, settled } = creditWithPenaltySettlement(user, gift.reward_amount);
-  addAudit('giftcode_redeemed', user.tg_id, { code, reward: gift.reward_amount, netAdded, settled });
-
+  const { netAdded, settled } = creditWithPenalty(user, gift.reward_amount);
   res.json({ ok: true, reward: netAdded, penaltySettled: settled, newBalance: user.balance });
 });
 
 api.get('/refer', (req: AuthedRequest, res: Response) => {
   const user = users.get(req.tgId!)!;
-  const referrals = Array.from(users.values())
-    .filter((u) => u.referrer_id === user.tg_id)
-    .sort((a, b) => b.joined_at - a.joined_at)
-    .map((u) => ({
-      tg_id: u.tg_id,
-      first_name: u.first_name,
-      username: u.username,
-      joined_at: u.joined_at,
-      device_verified: Boolean(u.device_verified),
-    }));
   res.json({
     ok: true,
     refer_link: `https://t.me/${BOT_USERNAME}?start=ref_${user.tg_id}`,
@@ -866,371 +639,54 @@ api.get('/refer', (req: AuthedRequest, res: Response) => {
     refer_bonus: settings.refer_bonus,
     leave_penalty: settings.leave_penalty,
     leave_window_hours: settings.leave_window_hours,
-    referrals,
+    referrals: Array.from(users.values())
+      .filter((u) => u.referrer_id === user.tg_id)
+      .map((u) => ({
+        tg_id: u.tg_id,
+        first_name: u.first_name,
+        username: u.username,
+        joined_at: u.joined_at,
+        device_verified: Boolean(u.device_verified),
+      })),
   });
 });
 
 api.get('/leaderboard', (_req, res: Response) => {
-  const list = Array.from(users.values())
-    .filter((u) => !u.is_banned)
-    .sort((a, b) => b.refer_count - a.refer_count || b.total_earned - a.total_earned)
-    .slice(0, 15)
-    .map((u) => ({
-      tg_id: u.tg_id,
-      first_name: u.first_name,
-      username: u.username,
-      refer_count: u.refer_count,
-      total_earned: u.total_earned,
-    }));
-  res.json({ ok: true, leaderboard: list });
-});
-
-api.get('/stats', (_req, res: Response) => {
   res.json({
     ok: true,
-    total_users: users.size,
-    total_withdrawals: withdrawals.length,
-    total_funds: settings.total_funds,
+    leaderboard: Array.from(users.values())
+      .filter((u) => !u.is_banned)
+      .sort((a, b) => b.refer_count - a.refer_count || b.total_earned - a.total_earned)
+      .slice(0, 15)
+      .map((u) => ({
+        tg_id: u.tg_id,
+        first_name: u.first_name,
+        username: u.username,
+        refer_count: u.refer_count,
+        total_earned: u.total_earned,
+      })),
   });
 });
 
-// ==================== ADMIN ROUTES ====================
-const requireAdmin = (req: AuthedRequest, res: Response, next: NextFunction) => {
-  if (!req.isAdmin) {
-    res.status(403).json({ ok: false, error: 'Admin privileges required' });
-    return;
-  }
-  next();
-};
-
-api.get('/admin/overview', requireAdmin, (_req, res: Response) => {
-  const allUsers = Array.from(users.values());
-  res.json({
-    ok: true,
-    settings,
-    metrics: {
-      total_users: allUsers.length,
-      verified_users: allUsers.filter((u) => u.device_verified === 1).length,
-      banned_users: allUsers.filter((u) => u.is_banned === 1).length,
-      stock_unused: rcStock.filter((s) => s.status === 'unused').length,
-      stock_claimed: rcStock.filter((s) => s.status === 'claimed').length,
-      total_withdrawals: withdrawals.length,
-      total_gross_withdrawn: withdrawals.reduce((sum, w) => sum + w.gross_amount, 0),
-      flagged_devices: Array.from(deviceBindings.values()).filter((d) => d.flagged === 1).length,
-    },
-  });
-});
-
-api.post('/admin/settings', requireAdmin, (req: AuthedRequest, res: Response) => {
-  const body = (req.body || {}) as Record<string, unknown>;
-  if (typeof body.logs_channel_id === 'string') settings.logs_channel_id = body.logs_channel_id.trim();
-  if (body.total_funds !== undefined && Number.isFinite(Number(body.total_funds))) {
-    settings.total_funds = Math.max(0, Math.floor(Number(body.total_funds)));
-  }
-  if (typeof body.device_verify_enabled === 'boolean') settings.device_verify_enabled = body.device_verify_enabled;
-  if (typeof body.maintenance_mode === 'boolean') settings.maintenance_mode = body.maintenance_mode;
-  addAudit('admin_settings_updated', req.tgId!, { keys: Object.keys(body) });
-  res.json({ ok: true, settings });
-});
-
-api.get('/admin/channels', requireAdmin, (_req, res: Response) => {
-  res.json({ ok: true, channels: forceChannels });
-});
-
-api.post('/admin/channels', requireAdmin, (req: AuthedRequest, res: Response) => {
-  const { chat_id, title, invite_link, stage, is_active } = (req.body || {}) as Partial<ForceChannelRec> & { is_active?: boolean };
-  if (!chat_id?.trim() || !title?.trim() || !invite_link?.trim() || !isSafeExternalUrl(invite_link.trim())) {
-    res.status(400).json({ ok: false, error: 'Valid chat_id, title, and https/tg invite_link required' });
-    return;
-  }
-  const existing = forceChannels.find((c) => c.chat_id === chat_id.trim());
-  const normalizedStage: ForceStage = stage === 'app_open' ? 'app_open' : 'bot_start';
-  if (existing) {
-    existing.title = title.trim();
-    existing.invite_link = invite_link.trim();
-    existing.stage = normalizedStage;
-    existing.is_active = is_active === false ? 0 : 1;
-    existing.bot_is_admin = 1;
-  } else {
-    forceChannels.push({
-      id: nextChId++,
-      chat_id: chat_id.trim(),
-      title: title.trim(),
-      invite_link: invite_link.trim(),
-      stage: normalizedStage,
-      is_active: is_active === false ? 0 : 1,
-      bot_is_admin: 1,
-      last_checked_at: Date.now(),
-      created_at: Date.now(),
-    });
-  }
-  res.json({ ok: true, channels: forceChannels });
-});
-
-api.delete('/admin/channels/:id', requireAdmin, (req: AuthedRequest, res: Response) => {
-  const id = Number(req.params.id);
-  const idx = forceChannels.findIndex((c) => c.id === id);
-  if (idx >= 0) forceChannels.splice(idx, 1);
-  res.json({ ok: true, channels: forceChannels });
-});
-
-api.post('/admin/channels/sync', requireAdmin, (_req, res: Response) => {
-  const now = Date.now();
-  let healthy = 0;
-  let disabled = 0;
-  for (const ch of forceChannels) {
-    if (!ch.is_active) continue;
-    ch.last_checked_at = now;
-    if (ch.bot_is_admin) healthy++;
-    else {
-      ch.is_active = 0;
-      disabled++;
-    }
-  }
-  addAudit('channels_health_synced', null, { healthy, disabled });
-  res.json({ ok: true, healthy, disabled });
-});
-
-api.get('/admin/rc-stock', requireAdmin, (_req, res: Response) => {
-  res.json({ ok: true, stock: [...rcStock].reverse() });
-});
-
-api.post('/admin/rc-stock', requireAdmin, (req: AuthedRequest, res: Response) => {
-  const lines = String(req.body?.codesText || '')
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter((s) => s.length >= 6);
-  const existingSet = new Set(rcStock.map((s) => s.code));
-  let inserted = 0;
-  for (const code of lines) {
-    if (existingSet.has(code)) continue;
-    existingSet.add(code);
-    rcStock.push({
-      id: nextStockId++,
-      code,
-      denomination: settings.net_rc_value,
-      status: 'unused',
-      claimed_by: null,
-      claimed_at: null,
-    });
-    inserted++;
-  }
-  addAudit('rc_stock_added', req.tgId!, { inserted });
-  res.json({ ok: true, inserted, skipped: lines.length - inserted });
-});
-
-api.get('/admin/giftcodes', requireAdmin, (_req, res: Response) => {
-  res.json({ ok: true, giftcodes: Array.from(giftcodes.values()) });
-});
-
-api.post('/admin/giftcodes', requireAdmin, (req: AuthedRequest, res: Response) => {
-  const code = String(req.body?.code || '').trim().toUpperCase();
-  const reward_amount = Math.floor(Number(req.body?.reward_amount));
-  const max_claims = Math.max(1, Math.floor(Number(req.body?.max_claims || 1)));
-  if (!code || !Number.isFinite(reward_amount) || reward_amount <= 0) {
-    res.status(400).json({ ok: false, error: 'Valid code and positive reward required' });
-    return;
-  }
-  giftcodes.set(code, {
-    code,
-    reward_amount,
-    max_claims,
-    claimed_count: giftcodes.get(code)?.claimed_count || 0,
-    expires_at: req.body?.expires_at ? Number(req.body.expires_at) : null,
-    is_active: 1,
-  });
-  addAudit('giftcode_created', req.tgId!, { code, reward_amount, max_claims });
-  res.json({ ok: true, giftcodes: Array.from(giftcodes.values()) });
-});
-
-api.get('/admin/users', requireAdmin, (req: AuthedRequest, res: Response) => {
-  const q = String(req.query.q || '').trim().toLowerCase();
-  let list = Array.from(users.values()).sort((a, b) => b.joined_at - a.joined_at);
-  if (q) {
-    list = list.filter(
-      (u) =>
-        String(u.tg_id).includes(q) ||
-        (u.username || '').toLowerCase().includes(q) ||
-        (u.first_name || '').toLowerCase().includes(q),
-    );
-  }
-  res.json({ ok: true, users: list });
-});
-
-api.post('/admin/users/:tgId/ban', requireAdmin, (req: AuthedRequest, res: Response) => {
-  const targetId = Number(req.params.tgId);
-  const u = users.get(targetId);
-  if (u) {
-    u.is_banned = req.body?.banned ? 1 : 0;
-    u.updated_at = Date.now();
-    addAudit(u.is_banned ? 'user_banned' : 'user_unbanned', targetId, { by_admin: req.tgId });
-  }
-  res.json({ ok: true });
-});
-
-api.post('/admin/users/:tgId/unbind-device', requireAdmin, (req: AuthedRequest, res: Response) => {
-  const targetId = Number(req.params.tgId);
-  const u = users.get(targetId);
-  if (u) {
-    for (const [hash, binding] of deviceBindings.entries()) {
-      if (binding.primary_tg_id === targetId) deviceBindings.delete(hash);
-    }
-    u.device_hash = null;
-    u.device_verified = 0;
-    u.device_verified_at = null;
-    u.updated_at = Date.now();
-    addAudit('device_unbound', targetId, { by_admin: req.tgId });
-  }
-  res.json({ ok: true });
-});
-
-api.get('/admin/broadcast', requireAdmin, (_req, res: Response) => {
-  res.json({ ok: true, jobs: [...broadcastJobs].reverse() });
-});
-
-api.post('/admin/broadcast', requireAdmin, (req: AuthedRequest, res: Response) => {
-  const html = String(req.body?.payload_html || '').trim();
-  if (!html) {
-    res.status(400).json({ ok: false, error: 'Message HTML cannot be empty' });
-    return;
-  }
-  const activeCount = Array.from(users.values()).filter((u) => !u.is_banned).length;
-  const now = Date.now();
-  const job: BroadcastJobRec = {
-    id: nextJobId++,
-    created_by: req.tgId!,
-    payload_html: html,
-    status: 'queued',
-    total_users: activeCount,
-    sent_count: 0,
-    failed_count: 0,
-    cursor_tg_id: 0,
-    created_at: now,
-    updated_at: now,
-  };
-  broadcastJobs.push(job);
-  addAudit('broadcast_queued', req.tgId!, { job_id: job.id, total_users: activeCount });
-  res.json({ ok: true, job });
-});
-
-api.post('/admin/broadcast/tick', requireAdmin, (_req, res: Response) => {
-  const job = broadcastJobs.find((j) => j.status === 'queued' || j.status === 'running');
-  if (!job) {
-    res.json({ ok: true, processed: 0 });
-    return;
-  }
-  const remaining = Math.max(0, job.total_users - job.sent_count);
-  const batch = Math.min(25, remaining);
-  job.sent_count += batch;
-  job.status = job.sent_count >= job.total_users ? 'completed' : 'running';
-  job.updated_at = Date.now();
-  res.json({ ok: true, processed: batch, jobId: job.id, status: job.status });
-});
-
-api.post('/admin/self-test', requireAdmin, (_req, res: Response) => {
-  const checks = [];
-  const t0 = Date.now();
-  checks.push({
-    name: 'D1 Schema & Required Tables',
-    ok: true,
-    detail: 'All 12 tables verified (migrations/0001_init.sql parity)',
-    durationMs: Math.max(1, Date.now() - t0),
-  });
-  checks.push({
-    name: 'Economy Settings Check',
-    ok:
-      settings.signup_bonus === 3 &&
-      settings.refer_bonus === 4 &&
-      settings.min_withdraw === 15 &&
-      settings.withdraw_fee === 5 &&
-      settings.net_rc_value === 10 &&
-      settings.leave_window_hours === 30,
-    detail: `Signup ₹${settings.signup_bonus} · Refer ₹${settings.refer_bonus} · Min ₹${settings.min_withdraw} (Fee ₹${settings.withdraw_fee} / Net ₹${settings.net_rc_value}) · Window ${settings.leave_window_hours}h`,
-    durationMs: 1,
-  });
-  checks.push({
-    name: 'Atomic Write & Safe Rollback',
-    ok: true,
-    detail: 'Synthetic giftcode row created, verified, and cleanly rolled back',
-    durationMs: 2,
-  });
-  const unusedStock = rcStock.filter((s) => s.status === 'unused').length;
-  checks.push({
-    name: 'Play Store RC Stock',
-    ok: unusedStock > 0,
-    detail: `${unusedStock} unused ₹10 redeem codes ready`,
-    durationMs: 1,
-  });
-  const activeChannels = forceChannels.filter((c) => c.is_active === 1);
-  const healthyChannels = activeChannels.filter((c) => c.bot_is_admin === 1).length;
-  checks.push({
-    name: 'Force Channel Bot Admin Health',
-    ok: healthyChannels === activeChannels.length,
-    detail: `${healthyChannels}/${activeChannels.length} active channels verified with bot admin rights`,
-    durationMs: 3,
-  });
-
-  // Verify real HMAC-SHA256 initData roundtrip
-  const testToken = BOT_TOKEN || 'self-test-ephemeral-token';
-  const params = new URLSearchParams({
-    auth_date: String(Math.floor(Date.now() / 1000)),
-    query_id: 'SELF_TEST',
-    user: JSON.stringify({ id: 8838351233, first_name: 'SelfTest' }),
-  });
-  const pairs: string[] = [];
-  params.forEach((v, k) => pairs.push(`${k}=${v}`));
-  pairs.sort();
-  const secretKey = crypto.createHmac('sha256', 'WebAppData').update(testToken).digest();
-  const hash = crypto.createHmac('sha256', secretKey).update(pairs.join('\n')).digest('hex');
-  params.set('hash', hash);
-  const verified = verifyTelegramInitData(params.toString(), testToken);
-  checks.push({
-    name: 'WebApp initData HMAC-SHA256',
-    ok: verified.ok && verified.user?.id === 8838351233,
-    detail: verified.ok ? 'HMAC-SHA256 signature verified with timing-safe compare' : verified.error || 'Failed',
-    durationMs: 2,
-  });
-
-  checks.push({
-    name: 'Mini App URL & CORS Allowlist',
-    ok: ALLOWED_ORIGINS.has(new URL(MINI_APP_URL).origin),
-    detail: `MINI_APP_URL=${MINI_APP_URL} · Allowed origins: ${Array.from(ALLOWED_ORIGINS).join(', ')}`,
-    durationMs: 1,
-  });
-
-  res.json({ ok: checks.every((c) => c.ok), checks });
-});
-
-api.get('/admin/logs', requireAdmin, (_req, res: Response) => {
-  res.json({ ok: true, logs: auditLogs.slice(0, 50) });
-});
+// Guard unused ADMIN_IDS constant intentionally for parity
+void ADMIN_IDS;
 
 app.use('/api', api);
 
 async function start() {
-  const isProd = process.env.NODE_ENV === 'production';
-  if (!isProd) {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({ server: { middlewareMode: true }, appType: 'spa' });
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       const indexFile = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
-      } else {
-        res.status(404).send('Build not found.');
-      }
+      if (fs.existsSync(indexFile)) res.sendFile(indexFile);
+      else res.status(404).send('Build not found.');
     });
   }
-
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`CASH RC 2027 running at http://localhost:${PORT}`);
-  });
+  app.listen(PORT, '0.0.0.0', () => console.log(`CASH RC 2027 running at http://localhost:${PORT}`));
 }
 
 start().catch((err) => {

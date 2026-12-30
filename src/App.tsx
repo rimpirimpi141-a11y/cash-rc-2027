@@ -1,13 +1,14 @@
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Gift,
   Home,
-  Shield,
+  Sparkles,
+  Ticket,
   User,
   Users,
   Wallet,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
-import { AdminPanel } from './components/AdminPanel';
+import { BonusTab } from './components/BonusTab';
 import { GiftcodeTab } from './components/GiftcodeTab';
 import { ProfileTab } from './components/ProfileTab';
 import { ReferTab } from './components/ReferTab';
@@ -24,312 +25,478 @@ import {
 import type {
   AppConfig,
   AppTab,
+  BonusStatus,
   GateState,
+  LeaderboardEntry,
+  ReferralMember,
   SurveyData,
   UserProfile,
   WithdrawalRecord,
 } from './types';
 
-interface AuthVerifyResponse {
-  ok: boolean;
-  session_token?: string;
-  user: UserProfile;
-  gate: GateState;
-}
+const DEFAULT_CONFIG: AppConfig = {
+  signup_bonus: 3,
+  refer_bonus: 4,
+  bonus_amount: 1,
+  bonus_cooldown_hours: 24,
+  min_withdraw: 10,
+  withdraw_amount: 10,
+  net_rc_value: 10,
+  leave_penalty: 1,
+  leave_window_hours: 30,
+  device_verify_enabled: true,
+  total_funds: 650,
+  maintenance_mode: false,
+  bot_handle: '@cashrc2027app',
+};
 
-interface MeResponse {
-  ok: boolean;
-  user: UserProfile;
-  config: AppConfig;
-  gate: GateState;
-  survey: SurveyData | null;
-  withdrawals: WithdrawalRecord[];
-}
+const NAV_ITEMS: Array<{ id: AppTab; label: string; icon: React.ElementType }> = [
+  { id: 'home', label: 'Home', icon: Home },
+  { id: 'bonus', label: 'Bonus', icon: Gift },
+  { id: 'refer', label: 'Refer', icon: Users },
+  { id: 'withdraw', label: 'Withdraw', icon: Wallet },
+  { id: 'giftcode', label: 'Code', icon: Ticket },
+  { id: 'profile', label: 'Profile', icon: User },
+];
 
-export default function App() {
-  const [booting, setBooting] = useState(true);
-  const [gateBusy, setGateBusy] = useState(false);
-  const [gateError, setGateError] = useState<string | null>(null);
+export function App() {
+  const [initLoading, setInitLoading] = useState(true);
+  const [actionLoading, setActionLoading] = useState(false);
+  const [isPreviewMode, setIsPreviewMode] = useState(false);
+  const [previewTgId, setPreviewTgId] = useState(8838351233);
   const [activeTab, setActiveTab] = useState<AppTab>('home');
 
-  const [previewTgId, setPreviewTgId] = useState<number>(8838351233);
   const [user, setUser] = useState<UserProfile | null>(null);
-  const [config, setConfig] = useState<AppConfig | null>(null);
-  const [gate, setGate] = useState<GateState | null>(null);
+  const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
+  const [bonus, setBonus] = useState<BonusStatus | null>(null);
+  const [gate, setGate] = useState<GateState>({
+    channels_passed: true,
+    missing_channels: [],
+    device_verify_enabled: true,
+    device_verified: false,
+  });
   const [survey, setSurvey] = useState<SurveyData | null>(null);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRecord[]>([]);
+  const [referLink, setReferLink] = useState('');
+  const [referrals, setReferrals] = useState<ReferralMember[]>([]);
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
+  const [toast, setToast] = useState<{ msg: string; tone: 'success' | 'error' } | null>(null);
 
-  const isTelegramEnv = Boolean(getTelegramInitData());
+  const showToast = useCallback((msg: string, tone: 'success' | 'error' = 'success') => {
+    setToast({ msg, tone });
+    window.setTimeout(() => setToast(null), 3200);
+  }, []);
 
-  const loadFullState = useCallback(async () => {
-    const me = await apiRequest<MeResponse>('/api/me');
+  const loadWorkspace = useCallback(async () => {
+    const me = await apiRequest<{
+      ok: boolean;
+      user: UserProfile;
+      config: AppConfig;
+      bonus: BonusStatus;
+      gate: GateState;
+      survey: SurveyData | null;
+      withdrawals: WithdrawalRecord[];
+    }>('/api/me');
+
     setUser(me.user);
     setConfig(me.config);
-    setGate(me.gate);
-    setSurvey(me.survey);
+    setBonus(me.bonus || null);
+    setGate((prev) => ({ ...prev, ...me.gate }));
+    setSurvey(me.survey || null);
     setWithdrawals(me.withdrawals || []);
+    if (me.user.refer_link) setReferLink(me.user.refer_link);
+
+    const [refRes, lbRes] = await Promise.all([
+      apiRequest<{ ok: boolean; refer_link: string; referrals: ReferralMember[] }>('/api/refer').catch(() => null),
+      apiRequest<{ ok: boolean; leaderboard: LeaderboardEntry[] }>('/api/leaderboard').catch(() => null),
+    ]);
+    if (refRes?.ok) {
+      setReferLink(refRes.refer_link);
+      setReferrals(refRes.referrals || []);
+    }
+    if (lbRes?.ok) {
+      setLeaderboard(lbRes.leaderboard || []);
+    }
   }, []);
 
   const authenticate = useCallback(
-    async (tgIdOverride?: number, withFingerprint = false) => {
-      setGateError(null);
-      const targetId = tgIdOverride ?? previewTgId;
-      const body: Record<string, unknown> = {
-        initData: getTelegramInitData() || undefined,
-        previewTgId: targetId,
-      };
-      if (withFingerprint) {
-        body.deviceFingerprint = buildDeviceFingerprint();
+    async (opts?: { withFingerprint?: boolean; overridePreviewId?: number }) => {
+      const initData = getTelegramInitData();
+      const preview = !initData;
+      setIsPreviewMode(preview);
+
+      const targetPreviewId = opts?.overridePreviewId ?? previewTgId;
+      const payload: Record<string, unknown> = preview
+        ? { previewTgId: targetPreviewId }
+        : { initData };
+
+      if (opts?.withFingerprint) {
+        payload.deviceFingerprint = buildDeviceFingerprint();
       }
-      const auth = await apiRequest<AuthVerifyResponse>('/api/auth/verify', {
+
+      const authRes = await apiRequest<{
+        ok: boolean;
+        session_token?: string;
+        user: UserProfile;
+        gate: GateState;
+      }>('/api/auth/verify', {
         method: 'POST',
-        body: JSON.stringify(body),
+        body: JSON.stringify(payload),
       });
-      if (auth.session_token) {
-        setSessionToken(auth.session_token);
+
+      if (authRes.session_token) {
+        setSessionToken(authRes.session_token);
       }
-      setUser(auth.user);
-      setGate(auth.gate);
-      await loadFullState();
+
+      setUser(authRes.user);
+      setGate(authRes.gate);
+      if (authRes.user.refer_link) setReferLink(authRes.user.refer_link);
+
+      await loadWorkspace();
     },
-    [loadFullState, previewTgId],
+    [loadWorkspace, previewTgId],
   );
 
   useEffect(() => {
     initTelegramWebApp();
-    authenticate(8838351233, false)
-      .catch((err) => {
-        setGateError(err instanceof Error ? err.message : 'Unable to connect');
-      })
-      .finally(() => setBooting(false));
+    (async () => {
+      try {
+        await authenticate({ withFingerprint: false });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Unable to connect', 'error');
+      } finally {
+        setInitLoading(false);
+      }
+    })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleJoinChannel = async (chatId: string) => {
-    setGateBusy(true);
-    setGateError(null);
+  const handleJoinPreviewChannel = async (chatId: string) => {
+    setActionLoading(true);
     try {
-      await apiRequest('/api/channels/verify', {
-        method: 'POST',
-        body: JSON.stringify({ joinChatId: chatId }),
-      });
-      await loadFullState();
+      const res = await apiRequest<{ ok: boolean; passed: boolean; missing_channels: GateState['missing_channels'] }>(
+        '/api/channels/verify',
+        { method: 'POST', body: JSON.stringify({ joinChatId: chatId }) },
+      );
+      setGate((prev) => ({
+        ...prev,
+        channels_passed: res.passed,
+        missing_channels: res.missing_channels || [],
+      }));
+      showToast('Channel membership recorded');
     } catch (err) {
-      setGateError(err instanceof Error ? err.message : 'Channel check failed');
+      showToast(err instanceof Error ? err.message : 'Channel update failed', 'error');
     } finally {
-      setGateBusy(false);
+      setActionLoading(false);
     }
   };
 
-  const handleConfirmAllChannels = async () => {
-    setGateBusy(true);
-    setGateError(null);
+  const handleConfirmAllPreview = async () => {
+    setActionLoading(true);
     try {
-      await apiRequest('/api/channels/verify', {
-        method: 'POST',
-        body: JSON.stringify({ confirmAll: true }),
-      });
-      await loadFullState();
+      const res = await apiRequest<{ ok: boolean; passed: boolean; missing_channels: GateState['missing_channels'] }>(
+        '/api/channels/verify',
+        { method: 'POST', body: JSON.stringify({ confirmAll: true }) },
+      );
+      setGate((prev) => ({
+        ...prev,
+        channels_passed: res.passed,
+        missing_channels: res.missing_channels || [],
+      }));
+      showToast('All required channels verified');
     } catch (err) {
-      setGateError(err instanceof Error ? err.message : 'Channel check failed');
+      showToast(err instanceof Error ? err.message : 'Verification failed', 'error');
     } finally {
-      setGateBusy(false);
+      setActionLoading(false);
+    }
+  };
+
+  const handleVerifyChannels = async () => {
+    setActionLoading(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; passed: boolean; missing_channels: GateState['missing_channels'] }>(
+        '/api/channels/verify',
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+      setGate((prev) => ({
+        ...prev,
+        channels_passed: res.passed,
+        missing_channels: res.missing_channels || [],
+      }));
+      if (res.passed) {
+        showToast('Channels verified!');
+        await loadWorkspace();
+      } else {
+        showToast(`Join remaining ${res.missing_channels.length} channel(s) first`, 'error');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Check failed', 'error');
+    } finally {
+      setActionLoading(false);
     }
   };
 
   const handleVerifyDevice = async () => {
-    setGateBusy(true);
-    setGateError(null);
+    setActionLoading(true);
     try {
-      await authenticate(previewTgId, true);
+      await authenticate({ withFingerprint: true });
+      showToast('Device Shield verified!');
     } catch (err) {
-      setGateError(err instanceof Error ? err.message : 'Device verification failed');
+      showToast(err instanceof Error ? err.message : 'Device verification failed', 'error');
     } finally {
-      setGateBusy(false);
+      setActionLoading(false);
     }
   };
 
   const handleSwitchPreviewUser = async (tgId: number) => {
     setPreviewTgId(tgId);
-    setActiveTab('home');
-    setGateBusy(true);
+    setActionLoading(true);
     try {
-      await authenticate(tgId, false);
+      await authenticate({ withFingerprint: false, overridePreviewId: tgId });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Switch failed', 'error');
     } finally {
-      setGateBusy(false);
+      setActionLoading(false);
     }
   };
 
-  const handleSaveSurvey = async (data: SurveyData) => {
-    await apiRequest('/api/survey', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    });
-    setSurvey(data);
-    setUser((prev) => (prev ? { ...prev, survey_completed: true } : prev));
+  const handleClaimBonus = async () => {
+    try {
+      const res = await apiRequest<{ ok: boolean; reward?: number; amount?: number; error?: string }>(
+        '/api/bonus/claim',
+        { method: 'POST' },
+      );
+      const added = res.reward ?? res.amount ?? config.bonus_amount;
+      showToast(`Daily bonus claimed: +₹${added}!`);
+      await loadWorkspace();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Bonus claim failed', 'error');
+    }
   };
 
-  if (booting) {
+  const handleSubmitSurvey = async (answers: { q1: string; q2: string; q3: string; q4: string; q5: string }) => {
+    try {
+      await apiRequest('/api/survey', { method: 'POST', body: JSON.stringify(answers) });
+      showToast('2027 check-in saved!');
+      await loadWorkspace();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not save check-in', 'error');
+    }
+  };
+
+  const handleWithdraw = async () => {
+    try {
+      await apiRequest('/api/withdraw', { method: 'POST' });
+      showToast(`₹${config.withdraw_amount || 10} withdrawal added to review queue!`);
+      await loadWorkspace();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Withdrawal failed', 'error');
+    }
+  };
+
+  const handleRedeemGiftcode = async (code: string) => {
+    try {
+      const res = await apiRequest<{ ok: boolean; reward?: number; amount?: number }>(
+        '/api/giftcode/redeem',
+        { method: 'POST', body: JSON.stringify({ code }) },
+      );
+      const added = res.reward ?? res.amount ?? 0;
+      showToast(`Gift code redeemed: +₹${added}!`);
+      await loadWorkspace();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Invalid gift code', 'error');
+    }
+  };
+
+  if (initLoading) {
     return (
-      <div className="min-h-screen flex items-center justify-center px-6">
+      <div className="min-h-screen flex items-center justify-center px-4">
         <div className="text-center space-y-3">
-          <p className="font-display text-3xl font-bold rgb-text">CASH RC 2027</p>
-          <p className="text-xs text-slate-400">Initializing secure session...</p>
+          <div className="mx-auto h-12 w-12 rounded-2xl bg-gradient-to-br from-emerald-500 to-blue-600 text-white flex items-center justify-center shadow-lg shadow-emerald-500/20">
+            <Sparkles className="h-6 w-6 animate-pulse" />
+          </div>
+          <p className="text-sm font-semibold text-slate-600">Loading CASH RC 2027…</p>
         </div>
       </div>
     );
   }
 
-  const gateLocked =
-    !user ||
-    !gate ||
-    !gate.channels_passed ||
-    (!gate.device_verified && (config?.device_verify_enabled ?? true));
+  const gateBlocked =
+    !gate.channels_passed || (config.device_verify_enabled && !gate.device_verified);
 
-  if (gateLocked && gate) {
+  if (gateBlocked) {
     return (
-      <StrictGate
-        gate={gate}
-        isTelegramEnv={isTelegramEnv}
-        loading={gateBusy}
-        error={gateError}
-        onJoinChannel={handleJoinChannel}
-        onConfirmAllChannels={handleConfirmAllChannels}
-        onVerifyDevice={handleVerifyDevice}
-        onSwitchPreviewUser={handleSwitchPreviewUser}
-        currentTgId={previewTgId}
-      />
+      <>
+        <StrictGate
+          gate={gate}
+          isPreviewMode={isPreviewMode}
+          previewTgId={previewTgId}
+          loading={actionLoading}
+          onJoinPreviewChannel={handleJoinPreviewChannel}
+          onConfirmAllPreview={handleConfirmAllPreview}
+          onVerifyChannels={handleVerifyChannels}
+          onVerifyDevice={handleVerifyDevice}
+          onSwitchPreviewUser={handleSwitchPreviewUser}
+        />
+        {toast && (
+          <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl text-sm font-semibold shadow-lg text-white bg-slate-900">
+            {toast.msg}
+          </div>
+        )}
+      </>
     );
   }
 
-  if (!user || !config) {
-    return (
-      <div className="min-h-screen flex items-center justify-center p-6 text-center">
-        <div className="space-y-3 max-w-sm">
-          <p className="text-lg font-semibold text-slate-100">Unable to load CASH RC 2027</p>
-          <p className="text-sm text-slate-400">{gateError || 'Please reopen the Mini App from Telegram.'}</p>
-        </div>
-      </div>
-    );
-  }
+  const currentUser = user || {
+    tg_id: previewTgId,
+    username: 'member',
+    first_name: 'Member',
+    balance: 0,
+    pending_penalty: 0,
+    total_earned: 0,
+    total_withdrawn: 0,
+    refer_count: 0,
+    device_verified: true,
+    survey_completed: false,
+  };
 
-  const navItems: Array<{ id: AppTab; label: string; icon: typeof Home }> = [
-    { id: 'home', label: 'Home', icon: Home },
-    { id: 'refer', label: 'Refer', icon: Users },
-    { id: 'withdraw', label: 'Withdraw', icon: Wallet },
-    { id: 'giftcode', label: 'Giftcode', icon: Gift },
-    { id: 'profile', label: 'Profile', icon: User },
-  ];
-  if (user.is_admin) {
-    navItems.push({ id: 'admin', label: 'Admin', icon: Shield });
-  }
+  const showLiveFundsFooter = activeTab !== 'home' && activeTab !== 'withdraw';
+  const unitValue = Math.max(1, config.net_rc_value || config.withdraw_amount || 10);
+  const availablePayouts = Math.max(0, Math.floor(config.total_funds / unitValue));
 
   return (
     <div className="min-h-screen flex flex-col">
-      {/* Clean 3-zone Top Bar Contract */}
-      <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-8 bg-[#06070d]/85 backdrop-blur-md border-b border-white/8">
-        <button
-          type="button"
-          onClick={() => setActiveTab('home')}
-          className="font-display text-lg font-bold tracking-tight rgb-text whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          CASH RC 2027
-        </button>
+      {/* Light 3-Zone Top Bar */}
+      <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/90 backdrop-blur-md">
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
+          <button
+            type="button"
+            onClick={() => setActiveTab('home')}
+            className="flex items-center gap-2.5 shrink-0"
+          >
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-500 to-blue-600 text-white shadow-sm">
+              <Sparkles className="h-4.5 w-4.5" />
+            </span>
+            <span className="font-display text-lg font-bold tracking-tight brand-gradient-text">
+              CASH RC 2027
+            </span>
+          </button>
 
-        <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-400">
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setActiveTab(item.id)}
-              className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
-                activeTab === item.id
-                  ? 'text-white border-cyan-400'
-                  : 'border-transparent hover:text-slate-100'
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
-        </nav>
+          <nav className="hidden md:flex items-center gap-1" aria-label="Primary navigation">
+            {NAV_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-3.5 text-sm font-semibold whitespace-nowrap transition ${
+                    active
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  <Icon className="h-4 w-4" />
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
 
-        <button
-          type="button"
-          onClick={() => setActiveTab('withdraw')}
-          className="font-mono tabular-nums px-3.5 py-1.5 min-h-[36px] rounded-lg bg-white/8 hover:bg-white/14 text-xs sm:text-sm font-semibold text-emerald-300 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
-        >
-          ₹{user.balance}
-        </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('withdraw')}
+            className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 font-mono text-sm font-bold text-white tabular-nums shadow-sm transition hover:bg-emerald-700"
+          >
+            <Wallet className="h-4 w-4" />
+            ₹{currentUser.balance}
+          </button>
+        </div>
       </header>
 
-      {/* Main Content Container */}
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-24 md:pb-12">
+      {/* Main Content */}
+      <main className="mx-auto w-full max-w-6xl flex-1 px-4 sm:px-6 pt-5 pb-28 md:pb-10 space-y-5">
         {activeTab === 'home' && (
           <SurveyAndCountdown
-            user={user}
+            user={currentUser}
             config={config}
+            bonus={bonus}
             survey={survey}
-            onSaveSurvey={handleSaveSurvey}
+            onSubmitSurvey={handleSubmitSurvey}
             onNavigate={setActiveTab}
+          />
+        )}
+
+        {activeTab === 'bonus' && (
+          <BonusTab
+            user={currentUser}
+            config={config}
+            bonus={bonus}
+            onClaim={handleClaimBonus}
           />
         )}
 
         {activeTab === 'refer' && (
           <ReferTab
-            referLink={user.refer_link || `https://t.me/CashRC2027Bot?start=ref_${user.tg_id}`}
-            referBonus={config.refer_bonus}
-            leavePenalty={config.leave_penalty}
-            leaveWindowHours={config.leave_window_hours}
+            user={currentUser}
+            config={config}
+            referLink={referLink}
+            referrals={referrals}
+            leaderboard={leaderboard}
+            onToast={showToast}
           />
         )}
 
         {activeTab === 'withdraw' && (
           <WithdrawTab
-            user={user}
+            user={currentUser}
             config={config}
-            onWithdrawComplete={(w, newBalance) => {
-              setWithdrawals((prev) => [w, ...prev]);
-              setUser((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      balance: newBalance,
-                      total_withdrawn: prev.total_withdrawn + w.gross_amount,
-                    }
-                  : prev,
-              );
-            }}
+            withdrawals={withdrawals}
+            onWithdraw={handleWithdraw}
+            onToast={showToast}
           />
         )}
 
         {activeTab === 'giftcode' && (
-          <GiftcodeTab
-            balance={user.balance}
-            onRedeemed={(newBalance, reward) => {
-              setUser((prev) =>
-                prev
-                  ? { ...prev, balance: newBalance, total_earned: prev.total_earned + reward }
-                  : prev,
-              );
-            }}
-          />
+          <GiftcodeTab config={config} onRedeem={handleRedeemGiftcode} />
         )}
 
         {activeTab === 'profile' && (
-          <ProfileTab user={user} withdrawals={withdrawals} survey={survey} />
+          <ProfileTab
+            user={currentUser}
+            config={config}
+            survey={survey}
+            withdrawals={withdrawals}
+            onToast={showToast}
+          />
         )}
 
-        {activeTab === 'admin' && user.is_admin && <AdminPanel />}
+        {showLiveFundsFooter && (
+          <div className="app-card px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs bg-white">
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-emerald-500" />
+              <span className="font-semibold text-slate-700">Live Funds Pool</span>
+            </div>
+            <div className="flex items-center gap-3 font-mono tabular-nums">
+              <span className="font-bold text-slate-900">
+                ₹{config.total_funds.toLocaleString('en-IN')}
+              </span>
+              <span className="text-slate-500">
+                {availablePayouts} × ₹{config.withdraw_amount || 10} ready
+              </span>
+            </div>
+          </div>
+        )}
       </main>
 
-      {/* Ergonomic Mobile Bottom Navigation Bar */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#06070d]/92 backdrop-blur-md border-t border-white/10 pb-safe">
-        <div
-          className={`grid items-center h-16 ${
-            navItems.length === 6 ? 'grid-cols-6' : 'grid-cols-5'
-          }`}
-        >
-          {navItems.map((item) => {
+      {/* Mobile Bottom Navigation */}
+      <nav
+        aria-label="Mobile navigation"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur-md pb-safe"
+      >
+        <div className="grid grid-cols-6">
+          {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
             return (
@@ -337,19 +504,31 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`flex flex-col items-center justify-center min-h-[48px] transition-colors cursor-pointer ${
-                  active ? 'text-cyan-300' : 'text-slate-500 hover:text-slate-300'
+                className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition ${
+                  active ? 'text-emerald-700' : 'text-slate-500'
                 }`}
               >
-                <Icon className="w-5 h-5" />
-                <span className="text-[10px] font-medium mt-1 whitespace-nowrap">
-                  {item.label}
-                </span>
+                <Icon className={`h-5 w-5 ${active ? 'stroke-[2.25]' : ''}`} />
+                <span>{item.label}</span>
               </button>
             );
           })}
         </div>
       </nav>
+
+      {/* Toast Notification */}
+      {toast && (
+        <div
+          role="status"
+          className={`fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 rounded-xl px-4 py-2.5 text-sm font-semibold text-white shadow-lg transition ${
+            toast.tone === 'error' ? 'bg-rose-600' : 'bg-slate-900'
+          }`}
+        >
+          {toast.msg}
+        </div>
+      )}
     </div>
   );
 }
+
+export default App;

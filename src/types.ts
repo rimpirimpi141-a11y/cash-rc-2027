@@ -10,7 +10,6 @@ export interface UserProfile {
   device_verified: boolean;
   survey_completed: boolean;
   joined_at?: number;
-  is_admin: boolean;
   refer_link?: string;
 }
 
@@ -28,12 +27,24 @@ export interface ForceChannel {
 export interface AppConfig {
   signup_bonus: number;
   refer_bonus: number;
+  bonus_amount: number;
+  bonus_cooldown_hours: number;
   min_withdraw: number;
+  withdraw_amount: number;
+  net_rc_value: number;
   leave_penalty: number;
   leave_window_hours: number;
   device_verify_enabled: boolean;
   total_funds: number;
   maintenance_mode: boolean;
+  bot_handle?: string;
+}
+
+export interface BonusStatus {
+  canClaim: boolean;
+  amount: number;
+  cooldownHours: number;
+  nextAvailableAt: number;
 }
 
 export interface GateState {
@@ -82,87 +93,5 @@ export interface LeaderboardEntry {
   total_earned: number;
 }
 
-export interface AdminOverview {
-  settings: {
-    signup_bonus: number;
-    refer_bonus: number;
-    min_withdraw: number;
-    withdraw_fee: number;
-    net_rc_value: number;
-    leave_penalty: number;
-    leave_window_hours: number;
-    device_verify_enabled: boolean;
-    logs_channel_id: string;
-    total_funds: number;
-    maintenance_mode: boolean;
-  };
-  metrics: {
-    total_users: number;
-    verified_users: number;
-    banned_users: number;
-    stock_unused: number;
-    stock_claimed: number;
-    total_withdrawals: number;
-    total_gross_withdrawn: number;
-    flagged_devices: number;
-  };
-}
-
-export interface RcStockItem {
-  id: number;
-  code: string;
-  denomination: number;
-  status: 'unused' | 'claimed' | 'disabled';
-  claimed_by: number | null;
-  claimed_at: number | null;
-}
-
-export interface GiftcodeItem {
-  code: string;
-  reward_amount: number;
-  max_claims: number;
-  claimed_count: number;
-  expires_at: number | null;
-  is_active: number;
-}
-
-export interface AdminUserItem {
-  tg_id: number;
-  username: string | null;
-  first_name: string | null;
-  balance: number;
-  pending_penalty: number;
-  refer_count: number;
-  device_verified: number;
-  device_hash: string | null;
-  is_banned: number;
-  joined_at: number;
-}
-
-export interface BroadcastJobItem {
-  id: number;
-  created_by: number;
-  payload_html: string;
-  status: string;
-  total_users: number;
-  sent_count: number;
-  failed_count: number;
-  created_at: number;
-}
-
-export interface SelfTestCheck {
-  name: string;
-  ok: boolean;
-  detail: string;
-  durationMs: number;
-}
-
-export interface AuditLogItem {
-  id: number;
-  event_type: string;
-  tg_id: number | null;
-  meta_json: string;
-  created_at: number;
-}
-
-export type AppTab = 'home' | 'refer' | 'withdraw' | 'giftcode' | 'profile' | 'admin';
+// NO Admin tab in Mini App UI — Admin lives exclusively inside the protected Telegram Bot panel
+export type AppTab = 'home' | 'bonus' | 'refer' | 'withdraw' | 'giftcode' | 'profile';

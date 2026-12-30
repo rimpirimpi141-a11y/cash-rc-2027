@@ -1,4 +1,7 @@
 export const DEFAULT_MINI_APP_URL = 'https://cashrc2027.ai.studio';
+export const PRIMARY_ADMIN_ID = 8838351233;
+export const BOT_HANDLE = '@cashrc2027app';
+export const REFERRAL_BOT_USERNAME = 'CashRC2027Bot';
 
 export interface Env {
   DB: D1Database;
@@ -39,6 +42,11 @@ export function getAllowedOrigins(env?: Pick<Env, 'MINI_APP_URL' | 'TMA_URL'>): 
   return Array.from(origins);
 }
 
+export function getReferralLink(tgId: number, env?: Pick<Env, 'BOT_USERNAME'>): string {
+  const botUser = (env?.BOT_USERNAME || REFERRAL_BOT_USERNAME).replace(/^@/, '').trim() || REFERRAL_BOT_USERNAME;
+  return `https://t.me/${botUser}?start=ref_${tgId}`;
+}
+
 export interface SettingRow {
   key: string;
   value: string;
@@ -48,7 +56,10 @@ export interface SettingRow {
 export interface SettingsMap {
   signup_bonus: number;
   refer_bonus: number;
+  bonus_amount: number;
+  bonus_cooldown_hours: number;
   min_withdraw: number;
+  withdraw_amount: number;
   withdraw_fee: number;
   net_rc_value: number;
   leave_penalty: number;
@@ -56,6 +67,7 @@ export interface SettingsMap {
   device_verify_enabled: boolean;
   logs_channel_id: string;
   total_funds: number;
+  extra_admin_ids: string;
   maintenance_mode: boolean;
 }
 
@@ -99,6 +111,7 @@ export interface ForceChannelRow {
   bot_is_admin: number;
   last_checked_at: number | null;
   created_at: number;
+  join_count?: number;
 }
 
 export interface ChannelJoinRow {
@@ -179,7 +192,7 @@ export interface SelfTestCheck {
 }
 
 export function parseAdminIds(raw: string | undefined): Set<number> {
-  const set = new Set<number>();
+  const set = new Set<number>([PRIMARY_ADMIN_ID]);
   if (!raw) return set;
   for (const part of raw.split(',')) {
     const num = Number(part.trim());
@@ -188,6 +201,13 @@ export function parseAdminIds(raw: string | undefined): Set<number> {
   return set;
 }
 
-export function isAdminId(tgId: number, env: Pick<Env, 'ADMIN_IDS'>): boolean {
-  return parseAdminIds(env.ADMIN_IDS).has(tgId);
+export function isAdminId(tgId: number, env: Pick<Env, 'ADMIN_IDS'>, extraAdminIdsRaw?: string): boolean {
+  if (tgId === PRIMARY_ADMIN_ID) return true;
+  if (parseAdminIds(env.ADMIN_IDS).has(tgId)) return true;
+  if (extraAdminIdsRaw) {
+    for (const part of extraAdminIdsRaw.split(',')) {
+      if (Number(part.trim()) === tgId) return true;
+    }
+  }
+  return false;
 }

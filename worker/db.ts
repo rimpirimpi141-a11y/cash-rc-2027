@@ -1,8 +1,16 @@
 import { maskRcCode, signTestInitData, verifyTelegramInitData } from './crypto';
-import { EMOJI_IDS, escapeHtml, isTelegramEntityError, stripTelegramHtml, tgBanner, tgEmoji } from './emojis';
 import {
+  EMOJI_IDS,
+  escapeHtml,
+  isTelegramEntityError,
+  stripTelegramHtml,
+  tgQuoteLog,
+} from './emojis';
+import {
+  PRIMARY_ADMIN_ID,
   getAllowedOrigins,
   getMiniAppUrl,
+  isAdminId,
   type AuditLogRow,
   type BroadcastJobRow,
   type Env,
@@ -34,28 +42,32 @@ const REQUIRED_TABLES = [
 const DEFAULT_SETTINGS: Record<string, string> = {
   signup_bonus: '3',
   refer_bonus: '4',
-  min_withdraw: '15',
-  withdraw_fee: '5',
+  bonus_amount: '1',
+  bonus_cooldown_hours: '24',
+  min_withdraw: '10',
+  withdraw_amount: '10',
+  withdraw_fee: '0',
   net_rc_value: '10',
   leave_penalty: '1',
   leave_window_hours: '30',
   device_verify_enabled: '1',
   logs_channel_id: '',
-  total_funds: '0',
+  total_funds: '650',
+  extra_admin_ids: '',
   maintenance_mode: '0',
 };
 
-/**
- * Enable SQLite foreign keys on the connection without running ad-hoc DDL migrations.
- */
+export interface ChatState {
+  action: string;
+  step?: number;
+  data?: Record<string, unknown>;
+  expiresAt: number;
+}
+
 export async function enableForeignKeys(db: D1Database): Promise<void> {
   await db.prepare('PRAGMA foreign_keys = ON').run();
 }
 
-/**
- * Non-DDL runtime sanity guard. Confirms migrations/0001_init.sql has been applied
- * and seeds any missing default keys in settings without running destructive ALTER loops.
- */
 export async function ensureRuntimeSanity(db: D1Database): Promise<{ ok: boolean; missingTables: string[] }> {
   await enableForeignKeys(db);
   const { results } = await db
@@ -78,22 +90,33 @@ export async function ensureRuntimeSanity(db: D1Database): Promise<{ ok: boolean
 }
 
 export async function getSettings(db: D1Database): Promise<SettingsMap> {
-  const { results } = await db.prepare('SELECT key, value FROM settings').all<{ key: string; value: string }>();
+  const { results } = await db
+    .prepare("SELECT key, value FROM settings WHERE key NOT LIKE 'chat_state:%' AND key NOT LIKE 'bonus_last:%'")
+    .all<{ key: string; value: string }>();
   const map: Record<string, string> = { ...DEFAULT_SETTINGS };
   for (const row of results || []) {
     map[row.key] = row.value;
   }
+  const minW = Math.max(1, Number(map.min_withdraw) || 10);
+  const withdrawAmt = Math.max(1, Number(map.withdraw_amount) || minW);
+  const fee = Math.max(0, Number(map.withdraw_fee) || 0);
+  const netVal = Math.max(1, Number(map.net_rc_value) || Math.max(1, withdrawAmt - fee));
+
   return {
-    signup_bonus: Number(map.signup_bonus) || 3,
-    refer_bonus: Number(map.refer_bonus) || 4,
-    min_withdraw: Number(map.min_withdraw) || 15,
-    withdraw_fee: Number(map.withdraw_fee) || 5,
-    net_rc_value: Number(map.net_rc_value) || 10,
-    leave_penalty: Number(map.leave_penalty) || 1,
-    leave_window_hours: Number(map.leave_window_hours) || 30,
+    signup_bonus: Math.max(0, Number(map.signup_bonus) || 0),
+    refer_bonus: Math.max(0, Number(map.refer_bonus) || 0),
+    bonus_amount: Math.max(0, Number(map.bonus_amount) || 0),
+    bonus_cooldown_hours: Math.max(1, Number(map.bonus_cooldown_hours) || 24),
+    min_withdraw: minW,
+    withdraw_amount: withdrawAmt,
+    withdraw_fee: fee,
+    net_rc_value: netVal,
+    leave_penalty: Math.max(0, Number(map.leave_penalty) || 0),
+    leave_window_hours: Math.max(1, Number(map.leave_window_hours) || 30),
     device_verify_enabled: map.device_verify_enabled !== '0',
     logs_channel_id: map.logs_channel_id || '',
-    total_funds: Number(map.total_funds) || 0,
+    total_funds: Math.max(0, Number(map.total_funds) || 0),
+    extra_admin_ids: map.extra_admin_ids || '',
     maintenance_mode: map.maintenance_mode === '1',
   };
 }
@@ -109,6 +132,66 @@ export async function setSetting(db: D1Database, key: string, value: string): Pr
     .run();
 }
 
+export async function getRawSetting(db: D1Database, key: string): Promise<string | null> {
+  const row = await db.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first<{ value: string }>();
+  return row?.value ?? null;
+}
+
+export async function deleteSetting(db: D1Database, key: string): Promise<void> {
+  await db.prepare('DELETE FROM settings WHERE key = ?').bind(key).run();
+}
+
+export async function getChatState(db: D1Database, tgId: number): Promise<ChatState | null> {
+  const raw = await getRawSetting(db, `chat_state:${tgId}`);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as ChatState;
+    if (!parsed || parsed.expiresAt < Date.now()) {
+      await deleteSetting(db, `chat_state:${tgId}`);
+      return null;
+    }
+    return parsed;
+  } catch {
+    await deleteSetting(db, `chat_state:${tgId}`);
+    return null;
+  }
+}
+
+export async function setChatState(
+  db: D1Database,
+  tgId: number,
+  state: Omit<ChatState, 'expiresAt'>,
+  ttlMs = 10 * 60 * 1000,
+): Promise<void> {
+  const payload: ChatState = { ...state, expiresAt: Date.now() + ttlMs };
+  await setSetting(db, `chat_state:${tgId}`, JSON.stringify(payload));
+}
+
+export async function clearChatState(db: D1Database, tgId: number): Promise<void> {
+  await deleteSetting(db, `chat_state:${tgId}`);
+}
+
+export async function isAdminUser(env: Env, tgId: number): Promise<boolean> {
+  if (tgId === PRIMARY_ADMIN_ID) return true;
+  if (isAdminId(tgId, env)) return true;
+  const extra = await getRawSetting(env.DB, 'extra_admin_ids');
+  return isAdminId(tgId, env, extra || '');
+}
+
+export async function getAllAdminIds(env: Env): Promise<number[]> {
+  const set = new Set<number>([PRIMARY_ADMIN_ID]);
+  for (const part of (env.ADMIN_IDS || '').split(',')) {
+    const n = Number(part.trim());
+    if (Number.isSafeInteger(n) && n > 0) set.add(n);
+  }
+  const extra = (await getRawSetting(env.DB, 'extra_admin_ids')) || '';
+  for (const part of extra.split(',')) {
+    const n = Number(part.trim());
+    if (Number.isSafeInteger(n) && n > 0) set.add(n);
+  }
+  return Array.from(set).sort((a, b) => a - b);
+}
+
 export async function logAudit(
   db: D1Database,
   eventType: string,
@@ -121,60 +204,66 @@ export async function logAudit(
     .run();
 }
 
-/**
- * Direct HTML dispatcher to the dynamic logs_channel_id stored in D1 settings.
- * Strictly uses <tg-emoji emoji-id="ID">.</tg-emoji> with zero static Unicode emojis.
- */
-export async function sendLogChannelEvent(
-  env: Env,
+export async function sendTelegramMessageSafe(
+  botToken: string,
+  chatId: string | number,
   htmlBody: string,
-): Promise<{ sent: boolean; error?: string }> {
+): Promise<{ sent: boolean; status?: number; retryAfter?: number; error?: string }> {
   try {
-    if (!env.BOT_TOKEN) return { sent: false, error: 'BOT_TOKEN missing' };
-    const settings = await getSettings(env.DB);
-    if (!settings.logs_channel_id) return { sent: false, error: 'logs_channel_id unset' };
-
-    let res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
+    let res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        chat_id: settings.logs_channel_id,
+        chat_id: chatId,
         text: htmlBody,
         parse_mode: 'HTML',
         disable_web_page_preview: true,
       }),
     });
-    if (!res.ok) {
-      const errText = await res.text();
-      if (res.status === 400 && isTelegramEntityError(errText)) {
-        res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            chat_id: settings.logs_channel_id,
-            text: stripTelegramHtml(htmlBody),
-            disable_web_page_preview: true,
-          }),
-        });
-        if (res.ok) return { sent: true };
-        return { sent: false, error: await res.text() };
-      }
-      return { sent: false, error: errText };
+
+    if (res.ok) return { sent: true, status: res.status };
+
+    if (res.status === 429) {
+      const errData = (await res.json().catch(() => ({}))) as { parameters?: { retry_after?: number } };
+      return { sent: false, status: 429, retryAfter: errData.parameters?.retry_after ?? 5 };
     }
-    return { sent: true };
+
+    const errText = await res.text().catch(() => '');
+    if (res.status === 400 && isTelegramEntityError(errText)) {
+      res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: stripTelegramHtml(htmlBody),
+          disable_web_page_preview: true,
+        }),
+      });
+      if (res.ok) return { sent: true, status: res.status };
+      return { sent: false, status: res.status, error: await res.text().catch(() => '') };
+    }
+
+    return { sent: false, status: res.status, error: errText };
   } catch (err) {
     return { sent: false, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+export async function sendLogChannelEvent(
+  env: Env,
+  htmlBody: string,
+): Promise<{ sent: boolean; error?: string }> {
+  if (!env.BOT_TOKEN) return { sent: false, error: 'BOT_TOKEN missing' };
+  const settings = await getSettings(env.DB);
+  if (!settings.logs_channel_id) return { sent: false, error: 'logs_channel_id unset' };
+  const res = await sendTelegramMessageSafe(env.BOT_TOKEN, settings.logs_channel_id, htmlBody);
+  return { sent: res.sent, error: res.error };
 }
 
 export async function getUser(db: D1Database, tgId: number): Promise<UserRow | null> {
   return db.prepare('SELECT * FROM users WHERE tg_id = ?').bind(tgId).first<UserRow>();
 }
 
-/**
- * Registers or updates a user row WITHOUT crediting signup/referral bonuses yet.
- * Bonuses are credited once inside `creditVerifiedSignupAndReferral` after gates pass.
- */
 export async function upsertUserProfile(
   db: D1Database,
   input: { tg_id: number; username?: string; first_name?: string; referrer_id?: number | null },
@@ -188,16 +277,13 @@ export async function upsertUserProfile(
       .prepare('UPDATE users SET username = ?, first_name = ?, updated_at = ? WHERE tg_id = ?')
       .bind(input.username ?? existing.username, input.first_name ?? existing.first_name, now, input.tg_id)
       .run();
-    const updated = await getUser(db, input.tg_id);
-    return { user: updated!, isNew: false };
+    return { user: (await getUser(db, input.tg_id))!, isNew: false };
   }
 
   let validReferrer: number | null = null;
   if (input.referrer_id && input.referrer_id !== input.tg_id) {
     const refUser = await getUser(db, input.referrer_id);
-    if (refUser && !refUser.is_banned) {
-      validReferrer = refUser.tg_id;
-    }
+    if (refUser && !refUser.is_banned) validReferrer = refUser.tg_id;
   }
 
   await db
@@ -211,14 +297,9 @@ export async function upsertUserProfile(
     .bind(input.tg_id, input.username ?? null, input.first_name ?? null, validReferrer, now, now)
     .run();
 
-  const created = await getUser(db, input.tg_id);
-  return { user: created!, isNew: true };
+  return { user: (await getUser(db, input.tg_id))!, isNew: true };
 }
 
-/**
- * Credits a positive reward amount to a user while auto-settling any pending_penalty balance.
- * Atomic conditional update prevents race conditions.
- */
 export async function creditWithPenaltySettlement(
   db: D1Database,
   tgId: number,
@@ -246,10 +327,6 @@ export async function creditWithPenaltySettlement(
   return { netAdded, penaltySettled: settled };
 }
 
-/**
- * Credits once-only ₹3 signup bonus (tracked via audit_logs uniqueness guard)
- * and ₹4 referral reward to referrer (with pending_penalty auto-settlement).
- */
 export async function creditVerifiedSignupAndReferral(
   env: Env,
   tgId: number,
@@ -263,23 +340,18 @@ export async function creditVerifiedSignupAndReferral(
     .bind(tgId)
     .first<{ id: number }>();
 
-  if (existingGrant) {
-    return { signupCredited: false, referrerCredited: false };
-  }
+  if (existingGrant) return { signupCredited: false, referrerCredited: false };
 
   const now = Date.now();
-  const signupBonus = settings.signup_bonus;
-  const referBonus = settings.refer_bonus;
-
-  await creditWithPenaltySettlement(env.DB, tgId, signupBonus);
-  await logAudit(env.DB, 'signup_bonus_credited', tgId, { amount: signupBonus });
+  await creditWithPenaltySettlement(env.DB, tgId, settings.signup_bonus);
+  await logAudit(env.DB, 'signup_bonus_credited', tgId, { amount: settings.signup_bonus });
 
   let referrerCredited = false;
   if (user.referrer_id && user.referrer_id !== tgId) {
     const referrer = await getUser(env.DB, user.referrer_id);
     if (referrer && !referrer.is_banned) {
-      const settled = Math.min(referrer.pending_penalty, referBonus);
-      const netAdded = referBonus - settled;
+      const settled = Math.min(referrer.pending_penalty, settings.refer_bonus);
+      const netAdded = settings.refer_bonus - settled;
       await env.DB.batch([
         env.DB
           .prepare(
@@ -297,7 +369,7 @@ export async function creditVerifiedSignupAndReferral(
           .bind(
             'referral_bonus_credited',
             referrer.tg_id,
-            JSON.stringify({ referred_tg_id: tgId, gross: referBonus, netAdded, settled }),
+            JSON.stringify({ referred_tg_id: tgId, gross: settings.refer_bonus, netAdded, settled }),
             now,
           ),
       ]);
@@ -307,23 +379,89 @@ export async function creditVerifiedSignupAndReferral(
 
   await sendLogChannelEvent(
     env,
-    `${tgBanner()} <b>NEW USER VERIFIED</b>\n` +
-      `${tgEmoji(EMOJI_IDS.verifiedBadge)} User: <code>${tgId}</code> (${escapeHtml(user.first_name || 'Member')})\n` +
-      `${tgEmoji(EMOJI_IDS.referChain)} Referrer: <code>${user.referrer_id ?? 'Direct'}</code>\n` +
-      `${tgEmoji(EMOJI_IDS.balance)} Signup Bonus: <b>INR ${signupBonus}</b>`,
+    tgQuoteLog(
+      'NEW USER VERIFIED',
+      [
+        `User: <code>${tgId}</code> (${escapeHtml(user.first_name || 'Member')})`,
+        `Referrer: <code>${user.referrer_id ?? 'Direct'}</code>`,
+        `Signup Bonus: <b>INR ${settings.signup_bonus}</b>`,
+        `Refer Reward: <b>${referrerCredited ? `INR ${settings.refer_bonus}` : 'N/A'}</b>`,
+      ],
+      EMOJI_IDS.verifiedBadge,
+    ),
   );
 
   return { signupCredited: true, referrerCredited };
 }
 
+export async function getBonusStatus(
+  env: Env,
+  tgId: number,
+): Promise<{ canClaim: boolean; amount: number; cooldownHours: number; nextAvailableAt: number }> {
+  const settings = await getSettings(env.DB);
+  const rawLast = await getRawSetting(env.DB, `bonus_last:${tgId}`);
+  const lastMs = Number(rawLast || '0');
+  const cooldownMs = settings.bonus_cooldown_hours * 3600 * 1000;
+  const nextAvailableAt = lastMs > 0 ? lastMs + cooldownMs : 0;
+  const canClaim = Date.now() >= nextAvailableAt;
+  return { canClaim, amount: settings.bonus_amount, cooldownHours: settings.bonus_cooldown_hours, nextAvailableAt };
+}
+
+export async function claimDailyBonus(
+  env: Env,
+  tgId: number,
+): Promise<{ ok: boolean; error?: string; reward?: number; penaltySettled?: number; newBalance?: number; nextAvailableAt?: number }> {
+  const settings = await getSettings(env.DB);
+  const user = await getUser(env.DB, tgId);
+  if (!user || user.is_banned) return { ok: false, error: 'Account unavailable' };
+  if (settings.device_verify_enabled && !user.device_verified) {
+    return { ok: false, error: 'Complete Device Shield verification in the Mini App first.' };
+  }
+
+  const status = await getBonusStatus(env, tgId);
+  if (!status.canClaim) {
+    const mins = Math.max(1, Math.ceil((status.nextAvailableAt - Date.now()) / 60000));
+    const hrs = Math.floor(mins / 60);
+    const remM = mins % 60;
+    return {
+      ok: false,
+      error: `Bonus already claimed. Next drop in ${hrs > 0 ? `${hrs}h ` : ''}${remM}m.`,
+      nextAvailableAt: status.nextAvailableAt,
+    };
+  }
+
+  const now = Date.now();
+  await setSetting(env.DB, `bonus_last:${tgId}`, String(now));
+  const { netAdded, penaltySettled } = await creditWithPenaltySettlement(env.DB, tgId, settings.bonus_amount);
+  await logAudit(env.DB, 'daily_bonus_claimed', tgId, { amount: settings.bonus_amount, netAdded, penaltySettled });
+
+  await sendLogChannelEvent(
+    env,
+    tgQuoteLog(
+      'DAILY BONUS CLAIMED',
+      [
+        `User: <code>${tgId}</code> (${escapeHtml(user.first_name || 'Member')})`,
+        `Bonus: <b>INR ${netAdded}</b>` + (penaltySettled > 0 ? ` (Settled INR ${penaltySettled})` : ''),
+      ],
+      EMOJI_IDS.bolt,
+    ),
+  );
+
+  const updated = await getUser(env.DB, tgId);
+  return {
+    ok: true,
+    reward: netAdded,
+    penaltySettled,
+    newBalance: updated?.balance ?? user.balance + netAdded,
+    nextAvailableAt: now + settings.bonus_cooldown_hours * 3600 * 1000,
+  };
+}
+
 /**
- * Atomic D1 withdrawal:
- * - Verifies balance >= min_withdraw (15)
- * - Claims 1 unused rc_stock row with denomination = net_rc_value (10)
- * - Deducts gross (15) from balance, increments total_withdrawn
- * - Inserts withdrawal record with masked_code = '***' + last 5 chars
+ * Places a withdrawal request into the Admin Payout Queue (deducts user balance atomically).
+ * Default clean ₹10 per withdrawal (respects dynamic admin settings).
  */
-export async function executeAtomicWithdrawal(
+export async function requestWithdrawalToQueue(
   env: Env,
   tgId: number,
 ): Promise<{ ok: boolean; error?: string; withdrawal?: WithdrawalRow; newBalance?: number }> {
@@ -335,112 +473,243 @@ export async function executeAtomicWithdrawal(
   if (user.is_banned) return { ok: false, error: 'Account is suspended' };
   if (settings.maintenance_mode) return { ok: false, error: 'Withdrawals are paused for maintenance' };
   if (settings.device_verify_enabled && !user.device_verified) {
-    return { ok: false, error: 'Complete device verification first' };
-  }
-  if (user.balance < settings.min_withdraw) {
-    return { ok: false, error: `Minimum withdrawal balance is INR ${settings.min_withdraw}` };
+    return { ok: false, error: 'Complete Device Shield verification first' };
   }
 
-  const gross = settings.min_withdraw;
+  const gross = settings.withdraw_amount;
   const fee = settings.withdraw_fee;
   const net = settings.net_rc_value;
-  const now = Date.now();
 
-  // Retry loop protects against concurrent claims picking the same unused rc_stock row
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const stock = await env.DB
-      .prepare("SELECT * FROM rc_stock WHERE status = 'unused' AND denomination = ? ORDER BY id ASC LIMIT 1")
-      .bind(net)
-      .first<RcStockRow>();
-
-    if (!stock) {
-      return { ok: false, error: 'Play Store redeem code stock is temporarily empty. Please check back soon.' };
-    }
-
-    const maskedCode = maskRcCode(stock.code);
-
-    const results = await env.DB.batch([
-      env.DB
-        .prepare(
-          `UPDATE rc_stock
-           SET status = 'claimed', claimed_by = ?, claimed_at = ?
-           WHERE id = ? AND status = 'unused'`,
-        )
-        .bind(tgId, now, stock.id),
-      env.DB
-        .prepare(
-          `UPDATE users
-           SET balance = balance - ?,
-               total_withdrawn = total_withdrawn + ?,
-               updated_at = ?
-           WHERE tg_id = ?
-             AND balance >= ?
-             AND EXISTS (
-               SELECT 1 FROM rc_stock WHERE id = ? AND status = 'claimed' AND claimed_by = ?
-             )`,
-        )
-        .bind(gross, gross, now, tgId, gross, stock.id, tgId),
-      env.DB
-        .prepare(
-          `INSERT INTO withdrawals (tg_id, gross_amount, fee_amount, net_rc_value, rc_code, masked_code, status, created_at)
-           SELECT ?, ?, ?, ?, ?, ?, 'approved', ?
-           WHERE EXISTS (
-             SELECT 1 FROM rc_stock WHERE id = ? AND status = 'claimed' AND claimed_by = ?
-           ) AND changes() > 0`,
-        )
-        .bind(tgId, gross, fee, net, stock.code, maskedCode, now, stock.id, tgId),
-    ]);
-
-    const stockChanges = results[0].meta.changes ?? 0;
-    const userChanges = results[1].meta.changes ?? 0;
-    const insertChanges = results[2].meta.changes ?? 0;
-
-    if (stockChanges === 1 && userChanges === 1 && insertChanges === 1) {
-      await logAudit(env.DB, 'withdrawal_approved', tgId, {
-        gross,
-        fee,
-        net,
-        masked_code: maskedCode,
-        rc_stock_id: stock.id,
-      });
-
-      await sendLogChannelEvent(
-        env,
-        `${tgEmoji(EMOJI_IDS.playStorePrimary)} <b>WITHDRAWAL APPROVED</b>\n` +
-          `${tgEmoji(EMOJI_IDS.verifiedGreen)} User: <code>${tgId}</code>\n` +
-          `${tgEmoji(EMOJI_IDS.balance)} Payout: <b>INR ${gross}</b> ${tgEmoji(EMOJI_IDS.arrow)} <b>INR ${net}</b>\n` +
-          `${tgEmoji(EMOJI_IDS.gift)} Code: <code>${escapeHtml(maskedCode)}</code>`,
-      );
-
-      const withdrawal = await env.DB
-        .prepare('SELECT * FROM withdrawals WHERE tg_id = ? AND rc_code = ? ORDER BY id DESC LIMIT 1')
-        .bind(tgId, stock.code)
-        .first<WithdrawalRow>();
-
-      const updatedUser = await getUser(env.DB, tgId);
-      return {
-        ok: true,
-        withdrawal: withdrawal!,
-        newBalance: updatedUser?.balance ?? Math.max(0, user.balance - gross),
-      };
-    }
-
-    // Roll back stock claim if user balance check lost the race
-    if (stockChanges === 1 && userChanges === 0) {
-      await env.DB
-        .prepare("UPDATE rc_stock SET status = 'unused', claimed_by = NULL, claimed_at = NULL WHERE id = ? AND claimed_by = ?")
-        .bind(stock.id, tgId)
-        .run();
-      return { ok: false, error: 'Insufficient balance or concurrent withdrawal detected' };
-    }
+  if (user.balance < settings.min_withdraw || user.balance < gross) {
+    return { ok: false, error: `Minimum withdrawal balance is INR ${Math.max(settings.min_withdraw, gross)}` };
+  }
+  if (settings.total_funds < net) {
+    return { ok: false, error: 'Live Funds pool is temporarily low. Please try again after restock.' };
   }
 
-  return { ok: false, error: 'Could not lock a redeem code due to high concurrency. Please try again.' };
+  const now = Date.now();
+  const batchRes = await env.DB.batch([
+    env.DB
+      .prepare(
+        `UPDATE users
+         SET balance = balance - ?,
+             total_withdrawn = total_withdrawn + ?,
+             updated_at = ?
+         WHERE tg_id = ? AND balance >= ?`,
+      )
+      .bind(gross, gross, now, tgId, gross),
+    env.DB
+      .prepare(
+        `INSERT INTO withdrawals (tg_id, gross_amount, fee_amount, net_rc_value, rc_code, masked_code, status, created_at)
+         SELECT ?, ?, ?, ?, 'PENDING', 'PENDING', 'pending', ?
+         WHERE changes() > 0`,
+      )
+      .bind(tgId, gross, fee, net, now),
+  ]);
+
+  if ((batchRes[0].meta.changes ?? 0) !== 1 || (batchRes[1].meta.changes ?? 0) !== 1) {
+    return { ok: false, error: 'Insufficient balance or concurrent request detected' };
+  }
+
+  const withdrawal = await env.DB
+    .prepare('SELECT * FROM withdrawals WHERE tg_id = ? ORDER BY id DESC LIMIT 1')
+    .bind(tgId)
+    .first<WithdrawalRow>();
+
+  await logAudit(env.DB, 'withdrawal_requested', tgId, {
+    withdrawal_id: withdrawal?.id,
+    gross,
+    fee,
+    net,
+  });
+
+  await sendLogChannelEvent(
+    env,
+    tgQuoteLog(
+      'WITHDRAWAL REQUESTED',
+      [
+        `User: <code>${tgId}</code> (${escapeHtml(user.first_name || 'Member')})`,
+        `Request ID: <code>#${withdrawal?.id ?? 0}</code>`,
+        `Amount: <b>INR ${gross}</b> (Queued for approval)`,
+        `Live Funds Available: <b>INR ${settings.total_funds}</b>`,
+      ],
+      EMOJI_IDS.playStoreAlt,
+    ),
+  );
+
+  const updatedUser = await getUser(env.DB, tgId);
+  return { ok: true, withdrawal: withdrawal!, newBalance: updatedUser?.balance ?? Math.max(0, user.balance - gross) };
 }
 
 /**
- * Atomic giftcode redemption with UNIQUE(code, tg_id) protection and auto-penalty settlement.
+ * Admin action: Approve a pending withdrawal from the Payout Queue.
+ * Assigns an unused RC stock code, deducts live funds pool, sends quote-styled receipt.
  */
+export async function approvePendingWithdrawal(
+  env: Env,
+  withdrawalId: number,
+  adminTgId: number,
+): Promise<{ ok: boolean; error?: string; withdrawal?: WithdrawalRow; remainingFunds?: number }> {
+  await enableForeignKeys(env.DB);
+  const w = await env.DB.prepare('SELECT * FROM withdrawals WHERE id = ?').bind(withdrawalId).first<WithdrawalRow>();
+  if (!w) return { ok: false, error: 'Withdrawal not found' };
+  if (w.status !== 'pending') return { ok: false, error: `Request is already ${w.status}` };
+
+  const stock = await env.DB
+    .prepare("SELECT * FROM rc_stock WHERE status = 'unused' ORDER BY id ASC LIMIT 1")
+    .first<RcStockRow>();
+  if (!stock) {
+    return { ok: false, error: 'No unused Play Store codes in RC Stock. Add stock before approving.' };
+  }
+
+  const now = Date.now();
+  const masked = maskRcCode(stock.code);
+  const settings = await getSettings(env.DB);
+  const nextFunds = Math.max(0, settings.total_funds - w.net_rc_value);
+
+  const batchRes = await env.DB.batch([
+    env.DB
+      .prepare("UPDATE rc_stock SET status = 'claimed', claimed_by = ?, claimed_at = ? WHERE id = ? AND status = 'unused'")
+      .bind(w.tg_id, now, stock.id),
+    env.DB
+      .prepare(
+        `UPDATE withdrawals
+         SET status = 'approved', rc_code = ?, masked_code = ?
+         WHERE id = ? AND status = 'pending' AND changes() > 0`,
+      )
+      .bind(stock.code, masked, w.id),
+    env.DB
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES ('total_funds', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .bind(String(nextFunds), now),
+  ]);
+
+  if ((batchRes[0].meta.changes ?? 0) !== 1 || (batchRes[1].meta.changes ?? 0) !== 1) {
+    return { ok: false, error: 'Concurrent approval conflict. Refresh Payout Queue.' };
+  }
+
+  await logAudit(env.DB, 'withdrawal_approved', w.tg_id, {
+    withdrawal_id: w.id,
+    by_admin: adminTgId,
+    gross: w.gross_amount,
+    fee: w.fee_amount,
+    net: w.net_rc_value,
+    masked_code: masked,
+    remaining_funds: nextFunds,
+  });
+
+  // Notify user with receipt
+  if (env.BOT_TOKEN) {
+    await sendTelegramMessageSafe(
+      env.BOT_TOKEN,
+      w.tg_id,
+      tgQuoteLog(
+        'PAYOUT APPROVED',
+        [
+          `Receipt: <code>#${w.id}</code>`,
+          `Requested: <b>INR ${w.gross_amount}</b>`,
+          ...(w.fee_amount > 0 ? [`Fee: <b>INR ${w.fee_amount}</b>`] : []),
+          `Play Store RC Value: <b>INR ${w.net_rc_value}</b>`,
+          `Code: <code>${escapeHtml(stock.code)}</code>`,
+          `Ref: <code>${escapeHtml(masked)}</code>`,
+        ],
+        EMOJI_IDS.verifiedGreen,
+      ),
+    );
+  }
+
+  // Notify logs group with masked code
+  await sendLogChannelEvent(
+    env,
+    tgQuoteLog(
+      'PAYOUT SETTLED',
+      [
+        `User: <code>${w.tg_id}</code>`,
+        `Payout: <b>INR ${w.gross_amount}</b> -> <b>INR ${w.net_rc_value}</b>` +
+          (w.fee_amount > 0 ? ` (Fee INR ${w.fee_amount})` : ''),
+        `Code: <code>${escapeHtml(masked)}</code>`,
+        `Live Funds Left: <b>INR ${nextFunds}</b>`,
+        `Approved By: <code>${adminTgId}</code>`,
+      ],
+      EMOJI_IDS.playStorePrimary,
+    ),
+  );
+
+  const updated = await env.DB.prepare('SELECT * FROM withdrawals WHERE id = ?').bind(w.id).first<WithdrawalRow>();
+  return { ok: true, withdrawal: updated!, remainingFunds: nextFunds };
+}
+
+/**
+ * Admin action: Reject a pending withdrawal and refund the user balance cleanly.
+ */
+export async function rejectPendingWithdrawal(
+  env: Env,
+  withdrawalId: number,
+  adminTgId: number,
+): Promise<{ ok: boolean; error?: string }> {
+  const w = await env.DB.prepare('SELECT * FROM withdrawals WHERE id = ?').bind(withdrawalId).first<WithdrawalRow>();
+  if (!w) return { ok: false, error: 'Withdrawal not found' };
+  if (w.status !== 'pending') return { ok: false, error: `Request is already ${w.status}` };
+
+  const now = Date.now();
+  const batchRes = await env.DB.batch([
+    env.DB
+      .prepare("UPDATE withdrawals SET status = 'rejected' WHERE id = ? AND status = 'pending'")
+      .bind(w.id),
+    env.DB
+      .prepare(
+        `UPDATE users
+         SET balance = balance + ?,
+             total_withdrawn = MAX(0, total_withdrawn - ?),
+             updated_at = ?
+         WHERE tg_id = ? AND changes() > 0`,
+      )
+      .bind(w.gross_amount, w.gross_amount, now, w.tg_id),
+  ]);
+
+  if ((batchRes[0].meta.changes ?? 0) !== 1) return { ok: false, error: 'Already processed' };
+
+  await logAudit(env.DB, 'withdrawal_rejected', w.tg_id, {
+    withdrawal_id: w.id,
+    by_admin: adminTgId,
+    refunded: w.gross_amount,
+  });
+
+  if (env.BOT_TOKEN) {
+    await sendTelegramMessageSafe(
+      env.BOT_TOKEN,
+      w.tg_id,
+      tgQuoteLog(
+        'WITHDRAWAL REJECTED',
+        [
+          `Receipt: <code>#${w.id}</code>`,
+          `Refunded: <b>INR ${w.gross_amount}</b> back to your vault.`,
+          `Verify channel joins & Device Shield before re-applying.`,
+        ],
+        EMOJI_IDS.errorCross,
+      ),
+    );
+  }
+
+  await sendLogChannelEvent(
+    env,
+    tgQuoteLog(
+      'WITHDRAWAL REJECTED',
+      [
+        `User: <code>${w.tg_id}</code>`,
+        `Request: <code>#${w.id}</code>`,
+        `Refunded: <b>INR ${w.gross_amount}</b>`,
+        `By Admin: <code>${adminTgId}</code>`,
+      ],
+      EMOJI_IDS.warningTriangle,
+    ),
+  );
+
+  return { ok: true };
+}
+
 export async function redeemGiftcode(
   env: Env,
   tgId: number,
@@ -448,26 +717,22 @@ export async function redeemGiftcode(
 ): Promise<{ ok: boolean; error?: string; reward?: number; penaltySettled?: number; newBalance?: number }> {
   await enableForeignKeys(env.DB);
   const code = rawCode.trim().toUpperCase();
-  if (!code) return { ok: false, error: 'Enter a giftcode' };
+  if (!code) return { ok: false, error: 'Enter a gift code' };
 
   const user = await getUser(env.DB, tgId);
   if (!user || user.is_banned) return { ok: false, error: 'Account unavailable' };
 
-  const gift = await env.DB
-    .prepare('SELECT * FROM giftcodes WHERE code = ?')
-    .bind(code)
-    .first<GiftcodeRow>();
-
-  if (!gift || !gift.is_active) return { ok: false, error: 'Giftcode is invalid or inactive' };
+  const gift = await env.DB.prepare('SELECT * FROM giftcodes WHERE code = ?').bind(code).first<GiftcodeRow>();
+  if (!gift || !gift.is_active) return { ok: false, error: 'Gift code is invalid or inactive' };
   const now = Date.now();
-  if (gift.expires_at && gift.expires_at < now) return { ok: false, error: 'Giftcode has expired' };
-  if (gift.claimed_count >= gift.max_claims) return { ok: false, error: 'Giftcode claim limit reached' };
+  if (gift.expires_at && gift.expires_at < now) return { ok: false, error: 'Gift code has expired' };
+  if (gift.claimed_count >= gift.max_claims) return { ok: false, error: 'Gift code claim limit reached' };
 
   const already = await env.DB
     .prepare('SELECT id FROM giftcode_claims WHERE code = ? AND tg_id = ?')
     .bind(code, tgId)
     .first<{ id: number }>();
-  if (already) return { ok: false, error: 'You already redeemed this giftcode' };
+  if (already) return { ok: false, error: 'You already redeemed this gift code' };
 
   const settled = Math.min(user.pending_penalty, gift.reward_amount);
   const netAdded = gift.reward_amount - settled;
@@ -482,11 +747,7 @@ export async function redeemGiftcode(
       )
       .bind(code, now),
     env.DB
-      .prepare(
-        `INSERT INTO giftcode_claims (code, tg_id, claimed_at)
-         SELECT ?, ?, ?
-         WHERE changes() > 0`,
-      )
+      .prepare('INSERT INTO giftcode_claims (code, tg_id, claimed_at) SELECT ?, ?, ? WHERE changes() > 0')
       .bind(code, tgId, now),
     env.DB
       .prepare(
@@ -501,7 +762,7 @@ export async function redeemGiftcode(
   ]);
 
   if ((batchRes[0].meta.changes ?? 0) !== 1 || (batchRes[1].meta.changes ?? 0) !== 1) {
-    return { ok: false, error: 'Giftcode could not be redeemed (exhausted or already used)' };
+    return { ok: false, error: 'Gift code could not be redeemed (exhausted or already used)' };
   }
 
   await logAudit(env.DB, 'giftcode_redeemed', tgId, { code, reward: gift.reward_amount, settled, netAdded });
@@ -514,9 +775,6 @@ export async function redeemGiftcode(
   };
 }
 
-/**
- * Verifies & binds a device fingerprint hash (strict 1-account-per-phone policy).
- */
 export async function verifyAndBindDevice(
   env: Env,
   tgId: number,
@@ -551,9 +809,15 @@ export async function verifyAndBindDevice(
     });
     await sendLogChannelEvent(
       env,
-      `${tgEmoji(EMOJI_IDS.alertDouble)} <b>DEVICE FLAGGED</b>\n` +
-        `${tgEmoji(EMOJI_IDS.errorCross)} Duplicate device detected for <code>${tgId}</code>\n` +
-        `${tgEmoji(EMOJI_IDS.warningTriangle)} Bound primary account: <code>${existing.primary_tg_id}</code>`,
+      tgQuoteLog(
+        'DEVICE SHIELD FLAG',
+        [
+          `Duplicate Account: <code>${tgId}</code>`,
+          `Primary Bound User: <code>${existing.primary_tg_id}</code>`,
+          `Device Hash: <code>${deviceHash.slice(0, 10)}</code>`,
+        ],
+        EMOJI_IDS.alertDouble,
+      ),
     );
     return {
       ok: false,
@@ -571,11 +835,7 @@ export async function verifyAndBindDevice(
       )
       .bind(deviceHash, tgId, userAgentHash, now, now),
     env.DB
-      .prepare(
-        `UPDATE users
-         SET device_hash = ?, device_verified = 1, device_verified_at = ?, updated_at = ?
-         WHERE tg_id = ?`,
-      )
+      .prepare('UPDATE users SET device_hash = ?, device_verified = 1, device_verified_at = ?, updated_at = ? WHERE tg_id = ?')
       .bind(deviceHash, now, now, tgId),
   ]);
 
@@ -583,19 +843,21 @@ export async function verifyAndBindDevice(
     await logAudit(env.DB, 'device_verified', tgId, { device_hash_prefix: deviceHash.slice(0, 12) });
     await sendLogChannelEvent(
       env,
-      `${tgEmoji(EMOJI_IDS.verifiedGreen)} <b>DEVICE VERIFIED</b>\n` +
-        `${tgEmoji(EMOJI_IDS.verifiedBadge)} User: <code>${tgId}</code>\n` +
-        `${tgEmoji(EMOJI_IDS.bolt)} Fingerprint: <code>${deviceHash.slice(0, 10)}</code>`,
+      tgQuoteLog(
+        'DEVICE VERIFIED',
+        [
+          `User: <code>${tgId}</code>`,
+          `Fingerprint: <code>${deviceHash.slice(0, 10)}</code>`,
+          `Shield Status: <b>Passed</b>`,
+        ],
+        EMOJI_IDS.verifiedGreen,
+      ),
     );
   }
 
   return { ok: true, status: 'verified' };
 }
 
-/**
- * Checks whether the bot itself is admin/creator inside a force channel.
- * If not, automatically disables the channel and alerts the logs channel.
- */
 export async function checkBotAdminInChannel(
   env: Env,
   channel: ForceChannelRow,
@@ -604,12 +866,10 @@ export async function checkBotAdminInChannel(
   try {
     const meRes = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/getMe`);
     const meData = (await meRes.json()) as { ok: boolean; result?: { id: number } };
-    if (!meData.ok || !meData.result?.id) {
-      return { isAdmin: false, error: 'getMe failed' };
-    }
-    const botId = meData.result.id;
+    if (!meData.ok || !meData.result?.id) return { isAdmin: false, error: 'getMe failed' };
+
     const cmRes = await fetch(
-      `https://api.telegram.org/bot${env.BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(channel.chat_id)}&user_id=${botId}`,
+      `https://api.telegram.org/bot${env.BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(channel.chat_id)}&user_id=${meData.result.id}`,
     );
     const cmData = (await cmRes.json()) as { ok: boolean; result?: { status: string }; description?: string };
     const status = cmData.result?.status;
@@ -628,9 +888,15 @@ export async function checkBotAdminInChannel(
       });
       await sendLogChannelEvent(
         env,
-        `${tgEmoji(EMOJI_IDS.warningTriangle)} <b>CHANNEL AUTO-REMOVED</b>\n` +
-          `${tgEmoji(EMOJI_IDS.telegram)} ${escapeHtml(channel.title)} (<code>${escapeHtml(channel.chat_id)}</code>)\n` +
-          `${tgEmoji(EMOJI_IDS.errorCross)} Reason: Bot is not an administrator. Channel removed from active gate.`,
+        tgQuoteLog(
+          'CHANNEL AUTO-REMOVED',
+          [
+            `Title: <b>${escapeHtml(channel.title)}</b>`,
+            `Chat ID: <code>${escapeHtml(channel.chat_id)}</code>`,
+            `Reason: Bot lost admin permission — deactivated from gate.`,
+          ],
+          EMOJI_IDS.warningTriangle,
+        ),
       );
       return { isAdmin: false, error: cmData.description || 'Bot is not admin' };
     }
@@ -660,9 +926,21 @@ export async function getActiveChannels(db: D1Database, stage?: ForceChannelStag
 }
 
 /**
- * Verifies a Telegram user has joined all active force channels for the given stage.
- * Automatically disables any channel where the bot lost admin rights.
+ * Returns all force channels with real per-channel attributed join counts from channel_joins.
  */
+export async function getChannelsWithCounts(db: D1Database): Promise<ForceChannelRow[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT fc.*, COALESCE(COUNT(cj.id), 0) AS join_count
+       FROM force_channels fc
+       LEFT JOIN channel_joins cj ON cj.chat_id = fc.chat_id AND cj.left_at IS NULL
+       GROUP BY fc.id
+       ORDER BY fc.stage ASC, fc.id ASC`,
+    )
+    .all<ForceChannelRow>();
+  return results || [];
+}
+
 export async function verifyUserForceChannels(
   env: Env,
   tgId: number,
@@ -672,9 +950,7 @@ export async function verifyUserForceChannels(
   const missing: ForceChannelRow[] = [];
   let disabledCount = 0;
 
-  if (!env.BOT_TOKEN) {
-    return { passed: channels.length === 0, missing: channels, disabledCount: 0 };
-  }
+  if (!env.BOT_TOKEN) return { passed: channels.length === 0, missing: channels, disabledCount: 0 };
 
   const now = Date.now();
   for (const ch of channels) {
@@ -710,10 +986,6 @@ export async function verifyUserForceChannels(
   return { passed: missing.length === 0, missing, disabledCount };
 }
 
-/**
- * Handles strict 30-hour referral leave penalty when a user leaves/is kicked from a required channel.
- * Deducts ₹1 from REFERRER balance (floor at 0; remainder queued into pending_penalty).
- */
 export async function handleChannelLeavePenalty(
   env: Env,
   tgId: number,
@@ -731,10 +1003,7 @@ export async function handleChannelLeavePenalty(
   const now = Date.now();
   if (!joinRow) return { applied: false };
 
-  await env.DB
-    .prepare('UPDATE channel_joins SET left_at = ? WHERE id = ?')
-    .bind(now, joinRow.id)
-    .run();
+  await env.DB.prepare('UPDATE channel_joins SET left_at = ? WHERE id = ?').bind(now, joinRow.id).run();
 
   const windowMs = settings.leave_window_hours * 3600 * 1000;
   if (joinRow.penalty_applied === 1 || now - joinRow.joined_at > windowMs) {
@@ -776,26 +1045,62 @@ export async function handleChannelLeavePenalty(
 
   await sendLogChannelEvent(
     env,
-    `${tgEmoji(EMOJI_IDS.warningTriangle)} <b>${settings.leave_window_hours}H LEAVE PENALTY APPLIED</b>\n` +
-      `${tgEmoji(EMOJI_IDS.errorCross)} Leaver: <code>${tgId}</code> left <code>${escapeHtml(chatId)}</code>\n` +
-      `${tgEmoji(EMOJI_IDS.balance)} Referrer <code>${referrer.tg_id}</code>: -INR ${deducted}` +
-      (queuedPenalty > 0 ? ` (+INR ${queuedPenalty} pending penalty)` : ''),
+    tgQuoteLog(
+      `${settings.leave_window_hours}H LEAVE PENALTY`,
+      [
+        `Leaver: <code>${tgId}</code> left <code>${escapeHtml(chatId)}</code>`,
+        `Referrer: <code>${referrer.tg_id}</code>`,
+        `Deducted: <b>INR ${deducted}</b>` + (queuedPenalty > 0 ? ` (+INR ${queuedPenalty} pending)` : ''),
+      ],
+      EMOJI_IDS.warningTriangle,
+    ),
   );
 
   return { applied: true, deducted, queuedPenalty, referrerId: referrer.tg_id };
 }
 
-/**
- * Processes one Cloudflare-safe batch (~25 msgs/sec) from broadcast_jobs queue.
- * Handles Telegram 429 retry_after cleanly by pausing job update for the next cron tick.
- */
+export async function performHardReset(env: Env, adminTgId: number): Promise<void> {
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM giftcode_claims'),
+    env.DB.prepare('DELETE FROM withdrawals'),
+    env.DB.prepare('DELETE FROM survey_responses'),
+    env.DB.prepare('DELETE FROM channel_joins'),
+    env.DB.prepare('DELETE FROM device_bindings'),
+    env.DB.prepare('DELETE FROM broadcast_jobs'),
+    env.DB.prepare('DELETE FROM audit_logs'),
+    env.DB.prepare(
+      `UPDATE users SET
+         balance = 0,
+         pending_penalty = 0,
+         total_earned = 0,
+         total_withdrawn = 0,
+         refer_count = 0,
+         referrer_id = NULL,
+         device_hash = NULL,
+         device_verified = 0,
+         device_verified_at = NULL,
+         survey_completed = 0,
+         updated_at = ?`,
+    ).bind(now),
+    env.DB.prepare('UPDATE giftcodes SET claimed_count = 0'),
+    env.DB.prepare("DELETE FROM settings WHERE key LIKE 'chat_state:%' OR key LIKE 'bonus_last:%'"),
+    env.DB
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES ('total_funds', '650', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .bind(now),
+  ]);
+  await logAudit(env.DB, 'hard_reset_executed', adminTgId, { reset_at: now });
+}
+
 export async function processBroadcastQueueTick(env: Env): Promise<{ processed: number; jobId?: number }> {
   if (!env.BOT_TOKEN) return { processed: 0 };
 
   const job = await env.DB
     .prepare("SELECT * FROM broadcast_jobs WHERE status IN ('queued', 'running') ORDER BY id ASC LIMIT 1")
     .first<BroadcastJobRow>();
-
   if (!job) return { processed: 0 };
 
   const batchSize = 25;
@@ -806,17 +1111,11 @@ export async function processBroadcastQueueTick(env: Env): Promise<{ processed: 
 
   const now = Date.now();
   if (!recipients || recipients.length === 0) {
-    await env.DB
-      .prepare("UPDATE broadcast_jobs SET status = 'completed', updated_at = ? WHERE id = ?")
-      .bind(now, job.id)
-      .run();
+    await env.DB.prepare("UPDATE broadcast_jobs SET status = 'completed', updated_at = ? WHERE id = ?").bind(now, job.id).run();
     return { processed: 0, jobId: job.id };
   }
 
-  await env.DB
-    .prepare("UPDATE broadcast_jobs SET status = 'running', updated_at = ? WHERE id = ?")
-    .bind(now, job.id)
-    .run();
+  await env.DB.prepare("UPDATE broadcast_jobs SET status = 'running', updated_at = ? WHERE id = ?").bind(now, job.id).run();
 
   let sent = 0;
   let failed = 0;
@@ -824,41 +1123,14 @@ export async function processBroadcastQueueTick(env: Env): Promise<{ processed: 
 
   for (const r of recipients) {
     cursor = r.tg_id;
-    let res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: r.tg_id,
-        text: job.payload_html,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-      }),
-    });
-
-    if (!res.ok && res.status === 400) {
-      const errBody = await res.text().catch(() => '');
-      if (isTelegramEntityError(errBody)) {
-        res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            chat_id: r.tg_id,
-            text: stripTelegramHtml(job.payload_html),
-            disable_web_page_preview: true,
-          }),
-        });
-      }
-    }
-
-    if (res.ok) {
+    const res = await sendTelegramMessageSafe(env.BOT_TOKEN, r.tg_id, job.payload_html);
+    if (res.sent) {
       sent++;
     } else if (res.status === 429) {
-      const errData = (await res.json().catch(() => ({}))) as { parameters?: { retry_after?: number } };
       await logAudit(env.DB, 'broadcast_rate_limited', job.created_by, {
         job_id: job.id,
-        retry_after: errData.parameters?.retry_after ?? 5,
+        retry_after: res.retryAfter ?? 5,
       });
-      // Save cursor before stopping so next cron resumes cleanly
       await env.DB
         .prepare(
           'UPDATE broadcast_jobs SET sent_count = sent_count + ?, failed_count = failed_count + ?, cursor_tg_id = ?, updated_at = ? WHERE id = ?',
@@ -869,8 +1141,6 @@ export async function processBroadcastQueueTick(env: Env): Promise<{ processed: 
     } else {
       failed++;
     }
-
-    // Gentle pacing (~25 msg/sec)
     await new Promise((resolve) => setTimeout(resolve, 40));
   }
 
@@ -887,60 +1157,35 @@ export async function processBroadcastQueueTick(env: Env): Promise<{ processed: 
   return { processed: sent + failed, jobId: job.id };
 }
 
-/**
- * Deep bot & database self-test with safe test rollback.
- */
 export async function runDeepSelfTest(env: Env): Promise<{ ok: boolean; checks: SelfTestCheck[] }> {
   const checks: SelfTestCheck[] = [];
 
-  // 1. Schema & tables check
   let t0 = Date.now();
   try {
     const sanity = await ensureRuntimeSanity(env.DB);
     checks.push({
-      name: 'D1 Schema & Required Tables',
+      name: 'D1 Schema & 12 Tables',
       ok: sanity.ok,
-      detail: sanity.ok
-        ? `All ${REQUIRED_TABLES.length} tables verified with PRAGMA foreign_keys = ON`
-        : `Missing tables: ${sanity.missingTables.join(', ')}`,
+      detail: sanity.ok ? 'All 12 tables verified' : `Missing: ${sanity.missingTables.join(', ')}`,
       durationMs: Date.now() - t0,
     });
   } catch (err) {
-    checks.push({
-      name: 'D1 Schema & Required Tables',
-      ok: false,
-      detail: err instanceof Error ? err.message : String(err),
-      durationMs: Date.now() - t0,
-    });
+    checks.push({ name: 'D1 Schema & 12 Tables', ok: false, detail: String(err), durationMs: Date.now() - t0 });
   }
 
-  // 2. Settings integrity
   t0 = Date.now();
   try {
     const s = await getSettings(env.DB);
-    const validEcon =
-      s.signup_bonus === 3 &&
-      s.refer_bonus === 4 &&
-      s.min_withdraw === 15 &&
-      s.withdraw_fee === 5 &&
-      s.net_rc_value === 10 &&
-      s.leave_window_hours === 30;
     checks.push({
-      name: 'Economy Settings Check',
-      ok: validEcon,
-      detail: `Signup INR ${s.signup_bonus} · Refer INR ${s.refer_bonus} · Min INR ${s.min_withdraw} (Fee ${s.withdraw_fee} / Net ${s.net_rc_value}) · Window ${s.leave_window_hours}h`,
+      name: 'Dynamic Economy & Live Funds',
+      ok: s.withdraw_amount > 0 && s.leave_window_hours > 0,
+      detail: `Signup INR ${s.signup_bonus} · Refer INR ${s.refer_bonus} · Bonus INR ${s.bonus_amount}/${s.bonus_cooldown_hours}h · Withdraw INR ${s.withdraw_amount} · Funds INR ${s.total_funds} · Leave ${s.leave_window_hours}h`,
       durationMs: Date.now() - t0,
     });
   } catch (err) {
-    checks.push({
-      name: 'Economy Settings Check',
-      ok: false,
-      detail: err instanceof Error ? err.message : String(err),
-      durationMs: Date.now() - t0,
-    });
+    checks.push({ name: 'Dynamic Economy & Live Funds', ok: false, detail: String(err), durationMs: Date.now() - t0 });
   }
 
-  // 3. Atomic write + rollback check
   t0 = Date.now();
   const testCode = `__SELFTEST_${Date.now()}`;
   try {
@@ -952,101 +1197,74 @@ export async function runDeepSelfTest(env: Env): Promise<{ ok: boolean; checks: 
     checks.push({
       name: 'D1 Write & Safe Rollback',
       ok: Boolean(row),
-      detail: 'Inserted, read back, and cleaned up synthetic giftcode row',
+      detail: 'Inserted, read back, and cleaned up synthetic row',
       durationMs: Date.now() - t0,
     });
   } catch (err) {
     await env.DB.prepare('DELETE FROM giftcodes WHERE code = ?').bind(testCode).run().catch(() => undefined);
-    checks.push({
-      name: 'D1 Write & Safe Rollback',
-      ok: false,
-      detail: err instanceof Error ? err.message : String(err),
-      durationMs: Date.now() - t0,
-    });
+    checks.push({ name: 'D1 Write & Safe Rollback', ok: false, detail: String(err), durationMs: Date.now() - t0 });
   }
 
-  // 4. RC stock check
   t0 = Date.now();
   try {
-    const stock = await env.DB
-      .prepare("SELECT COUNT(*) as cnt FROM rc_stock WHERE status = 'unused'")
-      .first<{ cnt: number }>();
+    const stock = await env.DB.prepare("SELECT COUNT(*) as cnt FROM rc_stock WHERE status = 'unused'").first<{ cnt: number }>();
     const count = stock?.cnt ?? 0;
     checks.push({
-      name: 'Play Store RC Stock',
+      name: 'RC Stock Inventory',
       ok: count > 0,
-      detail: count > 0 ? `${count} unused redeem codes ready` : 'No unused codes in stock — add bulk codes before opening withdrawals',
+      detail: count > 0 ? `${count} unused codes ready` : 'Add RC codes before approving payouts',
       durationMs: Date.now() - t0,
     });
   } catch (err) {
-    checks.push({
-      name: 'Play Store RC Stock',
-      ok: false,
-      detail: err instanceof Error ? err.message : String(err),
-      durationMs: Date.now() - t0,
-    });
+    checks.push({ name: 'RC Stock Inventory', ok: false, detail: String(err), durationMs: Date.now() - t0 });
   }
 
-  // 5. Force channels admin health
   t0 = Date.now();
   try {
     const channels = await getActiveChannels(env.DB);
     let healthy = 0;
     for (const ch of channels) {
-      const res = await checkBotAdminInChannel(env, ch);
-      if (res.isAdmin) healthy++;
+      if ((await checkBotAdminInChannel(env, ch)).isAdmin) healthy++;
     }
     checks.push({
-      name: 'Force Channel Bot Admin Health',
+      name: 'Force Channel Admin Health',
       ok: healthy === channels.length,
-      detail: `${healthy}/${channels.length} active channels verified with bot admin privileges`,
+      detail: `${healthy}/${channels.length} active channels verified`,
       durationMs: Date.now() - t0,
     });
   } catch (err) {
-    checks.push({
-      name: 'Force Channel Bot Admin Health',
-      ok: false,
-      detail: err instanceof Error ? err.message : String(err),
-      durationMs: Date.now() - t0,
-    });
+    checks.push({ name: 'Force Channel Admin Health', ok: false, detail: String(err), durationMs: Date.now() - t0 });
   }
 
-  // 6. initData HMAC-SHA256 verification round-trip
   t0 = Date.now();
   try {
     const testSecret = env.BOT_TOKEN || 'self-test-ephemeral-token';
-    const signed = await signTestInitData({ id: 8838351233, first_name: 'SelfTest' }, testSecret);
+    const signed = await signTestInitData({ id: PRIMARY_ADMIN_ID, first_name: 'SelfTest' }, testSecret);
     const verified = await verifyTelegramInitData(signed, testSecret);
     checks.push({
-      name: 'WebApp initData HMAC-SHA256',
-      ok: verified.ok && verified.user?.id === 8838351233,
-      detail: verified.ok ? 'HMAC-SHA256 sign + constant-time verify passed' : verified.error || 'Failed',
+      name: 'initData HMAC-SHA256',
+      ok: verified.ok && verified.user?.id === PRIMARY_ADMIN_ID,
+      detail: verified.ok ? 'Timing-safe HMAC check passed' : verified.error || 'Failed',
       durationMs: Date.now() - t0,
     });
   } catch (err) {
-    checks.push({
-      name: 'WebApp initData HMAC-SHA256',
-      ok: false,
-      detail: err instanceof Error ? err.message : String(err),
-      durationMs: Date.now() - t0,
-    });
+    checks.push({ name: 'initData HMAC-SHA256', ok: false, detail: String(err), durationMs: Date.now() - t0 });
   }
 
-  // 7. Mini App URL & CORS allowlist verification
   t0 = Date.now();
   const miniAppUrl = getMiniAppUrl(env);
   const allowedOrigins = getAllowedOrigins(env);
   let miniAppOk = false;
   try {
     const parsed = new URL(miniAppUrl);
-    miniAppOk = (parsed.protocol === 'https:' || parsed.protocol === 'http:') && allowedOrigins.includes(parsed.origin);
+    miniAppOk = allowedOrigins.includes(parsed.origin);
   } catch {
     miniAppOk = false;
   }
   checks.push({
-    name: 'Mini App URL & CORS Allowlist',
+    name: 'Mini App URL & CORS',
     ok: miniAppOk,
-    detail: `MINI_APP_URL=${miniAppUrl} · Allowed origins: ${allowedOrigins.join(', ')}`,
+    detail: `${miniAppUrl} (${allowedOrigins.length} allowed origins)`,
     durationMs: Date.now() - t0,
   });
 
@@ -1054,9 +1272,6 @@ export async function runDeepSelfTest(env: Env): Promise<{ ok: boolean; checks: 
 }
 
 export async function getRecentAuditLogs(db: D1Database, limit = 40): Promise<AuditLogRow[]> {
-  const { results } = await db
-    .prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?')
-    .bind(limit)
-    .all<AuditLogRow>();
+  const { results } = await db.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?').bind(limit).all<AuditLogRow>();
   return results || [];
 }

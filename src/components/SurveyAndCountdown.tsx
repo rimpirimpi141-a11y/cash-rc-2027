@@ -1,340 +1,377 @@
-import { ArrowRight, CheckCircle2, Gift, Share2, Wallet } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import type { AppConfig, AppTab, SurveyData, UserProfile } from '../types';
+import React, { useEffect, useState } from 'react';
+import {
+  ArrowRight,
+  CalendarClock,
+  CheckCircle2,
+  Gift,
+  ShieldCheck,
+  Sparkles,
+  Ticket,
+  Users,
+  Wallet,
+} from 'lucide-react';
+import type { AppConfig, AppTab, BonusStatus, SurveyData, UserProfile } from '../types';
 
 interface SurveyAndCountdownProps {
   user: UserProfile;
   config: AppConfig;
+  bonus: BonusStatus | null;
   survey: SurveyData | null;
-  onSaveSurvey: (data: SurveyData) => Promise<void>;
+  onSubmitSurvey: (answers: { q1: string; q2: string; q3: string; q4: string; q5: string }) => Promise<void>;
   onNavigate: (tab: AppTab) => void;
 }
 
-const SURVEY_QUESTIONS = [
+const QUESTIONS: Array<{ key: 'q1' | 'q2' | 'q3' | 'q4' | 'q5'; title: string; options: string[] }> = [
   {
-    key: 'q1' as const,
-    question: 'What is your top personal goal for 2027?',
-    options: ['Learn a new skill', 'Build income streams', 'Health & fitness', 'Travel & explore'],
+    key: 'q1',
+    title: 'Your biggest goal for 2027?',
+    options: ['Level up gaming', 'Build daily income', 'Learn new skills', 'Travel & fun'],
   },
   {
-    key: 'q2' as const,
-    question: 'How do you plan to spend your Play Store rewards?',
-    options: ['Games & in-app items', 'Apps & productivity', 'Movies & books', 'Save for later'],
+    key: 'q2',
+    title: 'Favorite reward type?',
+    options: ['Play Store Codes', 'Daily Bonus drops', 'Gift Code events', 'Referral rewards'],
   },
   {
-    key: 'q3' as const,
-    question: 'What excites you most about 2027 tech?',
-    options: ['Mobile gaming', 'Creator tools', 'Smart apps', 'Digital communities'],
+    key: 'q3',
+    title: 'How often do you check rewards?',
+    options: ['Every morning', 'Twice a day', 'Evenings only', 'Weekends'],
   },
   {
-    key: 'q4' as const,
-    question: 'How often will you check in for new giftcodes?',
-    options: ['Every day', 'A few times a week', 'Weekends only', 'On major drops'],
+    key: 'q4',
+    title: 'How many friends will you invite?',
+    options: ['1–3 friends', '4–10 friends', '10+ squad', 'Just exploring'],
   },
   {
-    key: 'q5' as const,
-    question: 'Pick your 2027 motto:',
-    options: ['Stay consistent', 'Build something real', 'Level up daily', 'Enjoy the journey'],
+    key: 'q5',
+    title: 'Ready for the 2027 launch drops?',
+    options: ['All in!', 'Ready to claim', 'Saving up first', 'Let’s go!'],
   },
 ];
 
-function getCountdownParts(targetMs: number) {
-  const diff = Math.max(0, targetMs - Date.now());
-  const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-  const hours = Math.floor((diff / (1000 * 60 * 60)) % 24);
-  const minutes = Math.floor((diff / (1000 * 60)) % 60);
-  const seconds = Math.floor((diff / 1000) % 60);
-  return { days, hours, minutes, seconds, reached: diff === 0 };
+function getCountdownTo2027() {
+  const target = new Date('2027-01-01T00:00:00').getTime();
+  const diff = Math.max(0, target - Date.now());
+  const days = Math.floor(diff / 86400000);
+  const hours = Math.floor((diff % 86400000) / 3600000);
+  const mins = Math.floor((diff % 3600000) / 60000);
+  const secs = Math.floor((diff % 60000) / 1000);
+  return { days, hours, mins, secs, reached: diff === 0 };
 }
 
-export function SurveyAndCountdown({
+export const SurveyAndCountdown: React.FC<SurveyAndCountdownProps> = ({
   user,
   config,
+  bonus,
   survey,
-  onSaveSurvey,
+  onSubmitSurvey,
   onNavigate,
-}: SurveyAndCountdownProps) {
+}) => {
   const [step, setStep] = useState(0);
-  const [answers, setAnswers] = useState<SurveyData>({
+  const [answers, setAnswers] = useState<Record<string, string>>({
     q1: survey?.q1 || '',
     q2: survey?.q2 || '',
     q3: survey?.q3 || '',
     q4: survey?.q4 || '',
     q5: survey?.q5 || '',
   });
-  const [saving, setSaving] = useState(false);
-  const [showTransition, setShowTransition] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [animatingYear, setAnimatingYear] = useState(false);
   const [displayYear, setDisplayYear] = useState(user.survey_completed ? '2027' : '2026');
-  const [revisitSurvey, setRevisitSurvey] = useState(false);
-
-  const target2027 = new Date('2027-01-01T00:00:00').getTime();
-  const [countdown, setCountdown] = useState(() => getCountdownParts(target2027));
+  const [countdown, setCountdown] = useState(getCountdownTo2027);
 
   useEffect(() => {
-    const id = window.setInterval(() => setCountdown(getCountdownParts(target2027)), 1000);
-    return () => window.clearInterval(id);
-  }, [target2027]);
+    const t = window.setInterval(() => setCountdown(getCountdownTo2027()), 1000);
+    return () => window.clearInterval(t);
+  }, []);
 
-  const activeQuestion = SURVEY_QUESTIONS[step];
+  useEffect(() => {
+    if (user.survey_completed && !animatingYear) {
+      setDisplayYear('2027');
+    }
+  }, [user.survey_completed, animatingYear]);
 
-  const handleSelectOption = async (opt: string) => {
-    const updated = { ...answers, [activeQuestion.key]: opt };
-    setAnswers(updated);
+  const handleSelect = async (key: string, value: string) => {
+    const next = { ...answers, [key]: value };
+    setAnswers(next);
 
-    if (step < SURVEY_QUESTIONS.length - 1) {
-      setStep((s) => s + 1);
+    if (step < QUESTIONS.length - 1) {
+      setStep(step + 1);
       return;
     }
 
-    setSaving(true);
+    setSubmitting(true);
     try {
-      await onSaveSurvey(updated);
-      setRevisitSurvey(false);
-      setShowTransition(true);
-      setDisplayYear('2026');
-      window.setTimeout(() => setDisplayYear('2027'), 420);
-      window.setTimeout(() => setShowTransition(false), 1800);
+      await onSubmitSurvey({
+        q1: next.q1,
+        q2: next.q2,
+        q3: next.q3,
+        q4: next.q4,
+        q5: next.q5,
+      });
+      setAnimatingYear(true);
+      setTimeout(() => setDisplayYear('2027'), 380);
+      setTimeout(() => setAnimatingYear(false), 950);
     } finally {
-      setSaving(false);
+      setSubmitting(false);
     }
   };
 
-  // Show 5-question survey on homepage until completed (or when user replays it)
-  if (!user.survey_completed || revisitSurvey) {
-    return (
-      <div className="space-y-6 animate-rise">
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div>
-            <p className="text-xs font-medium text-cyan-300 tracking-wide">
-              New Year 2027 Check-In · Question {step + 1} of 5
-            </p>
-            <h1 className="mt-1 text-3xl sm:text-4xl font-bold tracking-tight text-slate-100">
-              What will you do in 2027?
-            </h1>
-          </div>
-          {user.survey_completed && (
-            <button
-              type="button"
-              onClick={() => setRevisitSurvey(false)}
-              className="text-xs font-medium text-slate-400 hover:text-slate-100 underline underline-offset-4 cursor-pointer"
-            >
-              Back to countdown
-            </button>
-          )}
-        </div>
-
-        {/* Progress strip */}
-        <div className="grid grid-cols-5 gap-2">
-          {SURVEY_QUESTIONS.map((q, idx) => (
-            <button
-              key={q.key}
-              type="button"
-              onClick={() => setStep(idx)}
-              aria-label={`Go to question ${idx + 1}`}
-              className={`h-1.5 rounded-full transition-colors cursor-pointer ${
-                idx < step
-                  ? 'bg-emerald-400'
-                  : idx === step
-                    ? 'rgb-line'
-                    : 'bg-white/10'
-              }`}
-            />
-          ))}
-        </div>
-
-        <div className="rgb-frame p-6 sm:p-8 space-y-6">
-          <h2 className="text-xl sm:text-2xl font-semibold text-slate-100">
-            {activeQuestion.question}
-          </h2>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {activeQuestion.options.map((opt) => {
-              const selected = answers[activeQuestion.key] === opt;
-              return (
-                <button
-                  key={opt}
-                  type="button"
-                  disabled={saving}
-                  onClick={() => handleSelectOption(opt)}
-                  className={`group flex items-center justify-between gap-3 px-4 py-4 min-h-[56px] text-left rounded-xl border transition-all cursor-pointer ${
-                    selected
-                      ? 'bg-cyan-400/15 border-cyan-400/60 text-cyan-100'
-                      : 'bg-white/[0.03] border-white/10 text-slate-200 hover:bg-white/[0.07] hover:border-white/25'
-                  }`}
-                >
-                  <span className="text-sm font-medium">{opt}</span>
-                  <ArrowRight className="w-4 h-4 text-slate-500 group-hover:text-cyan-300 group-hover:translate-x-0.5 transition-transform shrink-0" />
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="flex items-center justify-between pt-2">
-            <button
-              type="button"
-              disabled={step === 0 || saving}
-              onClick={() => setStep((s) => Math.max(0, s - 1))}
-              className="text-xs font-medium text-slate-400 hover:text-slate-100 disabled:opacity-30 min-h-[40px] px-2 cursor-pointer"
-            >
-              Previous
-            </button>
-            <span className="text-xs text-slate-500">
-              {saving ? 'Saving your 2027 plan...' : 'Select an answer to continue'}
-            </span>
-          </div>
-        </div>
-      </div>
-    );
-  }
+  const withdrawAmt = config.withdraw_amount || 10;
+  const availablePayouts = Math.max(0, Math.floor(config.total_funds / Math.max(1, config.net_rc_value || withdrawAmt)));
+  const progressPct = Math.min(100, Math.round((user.balance / Math.max(1, withdrawAmt)) * 100));
 
   return (
-    <div className="space-y-6 animate-rise">
-      {/* 2026 -> 2027 Transition Hero & Pure Visual Live Countdown */}
-      <div className="rgb-frame p-6 sm:p-10 text-center overflow-hidden">
-        <div className="absolute inset-0 pointer-events-none opacity-40 rgb-ring"
-          style={{
-            background:
-              'radial-gradient(circle at 50% 35%, rgba(34,211,238,0.18), rgba(167,139,250,0.10) 40%, transparent 70%)',
-          }}
-        />
-        <div className="relative space-y-5">
-          <div className="flex items-center justify-center gap-3 text-xs font-medium text-slate-400">
-            <span>2026</span>
-            <span aria-hidden="true" className="text-cyan-400">→</span>
-            <span className="text-emerald-300">2027 Launch Countdown</span>
-          </div>
-
-          <div
-            className={`font-display text-6xl sm:text-8xl font-bold tracking-tight rgb-text leading-none ${
-              showTransition ? 'animate-flip-year' : ''
-            }`}
-          >
-            {displayYear}
-          </div>
-
-          <p className="text-sm text-slate-400 max-w-md mx-auto">
-            {countdown.reached
-              ? 'Happy New Year 2027. Your rewards vault and giftcode drops are open.'
-              : 'Live visual countdown to New Year 2027.'}
-          </p>
-
-          {/* Pure visual live countdown timer (no fake payout logic) */}
-          <div className="grid grid-cols-4 gap-2.5 sm:gap-4 max-w-xl mx-auto pt-2">
-            {[
-              { label: 'Days', value: countdown.days },
-              { label: 'Hours', value: countdown.hours },
-              { label: 'Minutes', value: countdown.minutes },
-              { label: 'Seconds', value: countdown.seconds },
-            ].map((unit) => (
-              <div
-                key={unit.label}
-                className="rounded-xl bg-black/45 border border-white/10 py-3.5 sm:py-5 px-2"
-              >
-                <div className="font-mono tabular-nums text-2xl sm:text-4xl font-bold text-white">
-                  {String(unit.value).padStart(2, '0')}
-                </div>
-                <div className="text-[11px] sm:text-xs text-slate-400 mt-1">{unit.label}</div>
-              </div>
-            ))}
-          </div>
-
-          <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
+    <div className="space-y-5 animate-rise">
+      {/* Wallet Hero + Live Funds Grid */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="app-card p-5 md:col-span-2 bg-gradient-to-br from-emerald-50/90 via-white to-blue-50/70">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1">
+              <p className="text-xs font-semibold uppercase tracking-wider text-emerald-700">
+                Available Balance
+              </p>
+              <p className="font-mono text-4xl font-bold tracking-tight text-slate-900 tabular-nums">
+                ₹{user.balance}
+              </p>
+              <p className="text-xs text-slate-600">
+                {user.balance >= withdrawAmt
+                  ? `Ready to withdraw ₹${withdrawAmt} Play Store code`
+                  : `₹${Math.max(0, withdrawAmt - user.balance)} more to unlock ₹${withdrawAmt} payout`}
+              </p>
+            </div>
             <button
               type="button"
-              onClick={() => {
-                setStep(0);
-                setRevisitSurvey(true);
-              }}
-              className="text-xs font-medium text-slate-400 hover:text-cyan-300 transition-colors cursor-pointer"
+              onClick={() => onNavigate('withdraw')}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-emerald-600 px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700"
             >
-              Update 2027 survey answers
+              <Wallet className="h-4 w-4" />
+              Withdraw ₹{withdrawAmt}
             </button>
           </div>
-        </div>
-      </div>
 
-      {/* Vault Summary Metrics */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-        <div className="rounded-2xl bg-[#0c101b] border border-white/10 p-4 sm:p-5">
-          <p className="text-xs text-slate-400">Available Balance</p>
-          <p className="mt-1.5 font-mono tabular-nums text-2xl sm:text-3xl font-bold text-white">
-            ₹{user.balance}
-          </p>
-          <p className="mt-1 text-xs text-slate-500">Min payout ₹{config.min_withdraw}</p>
+          {/* Payout progress bar */}
+          <div className="mt-5 space-y-1.5">
+            <div className="flex items-center justify-between text-xs font-medium text-slate-600">
+              <span>Next Payout Goal</span>
+              <span className="font-mono tabular-nums text-slate-900">
+                ₹{Math.min(user.balance, withdrawAmt)} / ₹{withdrawAmt} ({progressPct}%)
+              </span>
+            </div>
+            <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-200/80">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-blue-500 transition-all duration-300"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+          </div>
+
+          <div className="mt-4 grid grid-cols-3 gap-3 border-t border-slate-200/70 pt-4 text-center sm:text-left">
+            <div>
+              <p className="text-[11px] font-medium text-slate-500">Total Earned</p>
+              <p className="font-mono text-base font-bold text-slate-900 tabular-nums">₹{user.total_earned}</p>
+            </div>
+            <div>
+              <p className="text-[11px] font-medium text-slate-500">Withdrawn</p>
+              <p className="font-mono text-base font-bold text-blue-700 tabular-nums">₹{user.total_withdrawn}</p>
+            </div>
+            <div>
+              <p className="text-[11px] font-medium text-slate-500">Referrals</p>
+              <p className="font-mono text-base font-bold text-violet-700 tabular-nums">{user.refer_count}</p>
+            </div>
+          </div>
         </div>
-        <div className="rounded-2xl bg-[#0c101b] border border-white/10 p-4 sm:p-5">
-          <p className="text-xs text-slate-400">Total Earned</p>
-          <p className="mt-1.5 font-mono tabular-nums text-2xl sm:text-3xl font-bold text-emerald-300">
-            ₹{user.total_earned}
-          </p>
-          <p className="mt-1 text-xs text-slate-500">Signup ₹{config.signup_bonus} · Refer ₹{config.refer_bonus}</p>
-        </div>
-        <div className="rounded-2xl bg-[#0c101b] border border-white/10 p-4 sm:p-5">
-          <p className="text-xs text-slate-400">Verified Referrals</p>
-          <p className="mt-1.5 font-mono tabular-nums text-2xl sm:text-3xl font-bold text-cyan-300">
-            {user.refer_count}
-          </p>
-          <p className="mt-1 text-xs text-slate-500">{config.leave_window_hours}h retention guard</p>
-        </div>
-        <div className="rounded-2xl bg-[#0c101b] border border-white/10 p-4 sm:p-5">
-          <p className="text-xs text-slate-400">Platform Pool</p>
-          <p className="mt-1.5 font-mono tabular-nums text-2xl sm:text-3xl font-bold text-fuchsia-300">
-            ₹{config.total_funds.toLocaleString('en-IN')}
-          </p>
-          <p className="mt-1 text-xs text-slate-500 flex items-center gap-1">
-            <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-            <span>Device verified</span>
-          </p>
+
+        {/* Live Funds Pool Card */}
+        <div className="app-card p-5 flex flex-col justify-between bg-gradient-to-br from-blue-600 to-indigo-700 text-white border-transparent shadow-md shadow-blue-600/15">
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold uppercase tracking-wider text-blue-100">
+                Live Funds Pool
+              </span>
+              <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-300">
+                <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                Live
+              </span>
+            </div>
+            <p className="font-mono text-3xl font-bold tabular-nums pt-1">
+              ₹{config.total_funds.toLocaleString('en-IN')}
+            </p>
+            <p className="text-xs text-blue-100">
+              {availablePayouts} payouts of ₹{withdrawAmt} available now
+            </p>
+          </div>
+          <div className="mt-4 flex items-center justify-between rounded-xl bg-white/12 px-3 py-2.5 text-xs">
+            <span className="inline-flex items-center gap-1.5 text-blue-50">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-300" />
+              Admin-verified pool
+            </span>
+            <button
+              type="button"
+              onClick={() => onNavigate('withdraw')}
+              className="font-semibold text-white underline-offset-2 hover:underline"
+            >
+              Details
+            </button>
+          </div>
         </div>
       </div>
 
       {/* Quick Actions */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <button
           type="button"
-          onClick={() => onNavigate('refer')}
-          className="flex items-center justify-between gap-3 p-4 rounded-2xl bg-[#0c101b] border border-white/10 hover:border-cyan-400/40 transition-colors text-left cursor-pointer"
+          onClick={() => onNavigate('bonus')}
+          className="app-card p-4 text-left transition hover:border-amber-300 hover:shadow-md min-h-[84px]"
         >
-          <div className="flex items-center gap-3">
-            <Share2 className="w-5 h-5 text-cyan-300 shrink-0" />
-            <div>
-              <p className="text-sm font-semibold text-slate-100">Invite Friends</p>
-              <p className="text-xs text-slate-400">Earn ₹{config.refer_bonus} per verified join</p>
-            </div>
+          <div className="flex items-center justify-between">
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-100 text-amber-700">
+              <Gift className="h-5 w-5" />
+            </span>
+            {bonus?.canClaim && (
+              <span className="text-[11px] font-bold text-emerald-600">Ready</span>
+            )}
           </div>
-          <ArrowRight className="w-4 h-4 text-slate-500" />
+          <p className="mt-2.5 text-sm font-semibold text-slate-900">Daily Bonus</p>
+          <p className="text-xs text-slate-500 font-mono tabular-nums">+₹{config.bonus_amount} / {config.bonus_cooldown_hours}h</p>
         </button>
 
         <button
           type="button"
-          onClick={() => onNavigate('withdraw')}
-          className="flex items-center justify-between gap-3 p-4 rounded-2xl bg-[#0c101b] border border-white/10 hover:border-emerald-400/40 transition-colors text-left cursor-pointer"
+          onClick={() => onNavigate('refer')}
+          className="app-card p-4 text-left transition hover:border-blue-300 hover:shadow-md min-h-[84px]"
         >
-          <div className="flex items-center gap-3">
-            <Wallet className="w-5 h-5 text-emerald-300 shrink-0" />
-            <div>
-              <p className="text-sm font-semibold text-slate-100">Withdraw Code</p>
-              <p className="text-xs text-slate-400">Redeem from ₹{config.min_withdraw} balance</p>
-            </div>
-          </div>
-          <ArrowRight className="w-4 h-4 text-slate-500" />
+          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-blue-100 text-blue-700">
+            <Users className="h-5 w-5" />
+          </span>
+          <p className="mt-2.5 text-sm font-semibold text-slate-900">Invite Friends</p>
+          <p className="text-xs text-slate-500 font-mono tabular-nums">+₹{config.refer_bonus} per refer</p>
         </button>
 
         <button
           type="button"
           onClick={() => onNavigate('giftcode')}
-          className="flex items-center justify-between gap-3 p-4 rounded-2xl bg-[#0c101b] border border-white/10 hover:border-fuchsia-400/40 transition-colors text-left cursor-pointer"
+          className="app-card p-4 text-left transition hover:border-violet-300 hover:shadow-md min-h-[84px]"
         >
-          <div className="flex items-center gap-3">
-            <Gift className="w-5 h-5 text-fuchsia-300 shrink-0" />
-            <div>
-              <p className="text-sm font-semibold text-slate-100">Redeem Giftcode</p>
-              <p className="text-xs text-slate-400">Apply drop codes instantly</p>
-            </div>
-          </div>
-          <ArrowRight className="w-4 h-4 text-slate-500" />
+          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-100 text-violet-700">
+            <Ticket className="h-5 w-5" />
+          </span>
+          <p className="mt-2.5 text-sm font-semibold text-slate-900">Gift Code</p>
+          <p className="text-xs text-slate-500">Redeem drops</p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onNavigate('withdraw')}
+          className="app-card p-4 text-left transition hover:border-emerald-300 hover:shadow-md min-h-[84px]"
+        >
+          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700">
+            <Wallet className="h-5 w-5" />
+          </span>
+          <p className="mt-2.5 text-sm font-semibold text-slate-900">Withdraw</p>
+          <p className="text-xs text-slate-500 font-mono tabular-nums">₹{withdrawAmt} RC code</p>
         </button>
       </div>
+
+      {/* 5-Question 2027 Survey OR Countdown */}
+      {!user.survey_completed || animatingYear ? (
+        <div className="app-card p-5 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-violet-100 text-violet-700">
+                <Sparkles className="h-5 w-5" />
+              </span>
+              <div>
+                <h2 className="text-base font-bold text-slate-900">Quick 2027 Check-In</h2>
+                <p className="text-xs text-slate-500">Answer 5 quick questions to unlock the 2027 countdown</p>
+              </div>
+            </div>
+            <span className="font-mono text-xs font-bold text-violet-700 tabular-nums">
+              {Math.min(step + 1, QUESTIONS.length)}/{QUESTIONS.length}
+            </span>
+          </div>
+
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+            <div
+              className="h-full rounded-full bg-violet-600 transition-all duration-300"
+              style={{ width: `${((step + 1) / QUESTIONS.length) * 100}%` }}
+            />
+          </div>
+
+          {animatingYear ? (
+            <div className="py-6 text-center space-y-1">
+              <p className="text-xs font-semibold uppercase tracking-widest text-violet-600">
+                Transitioning
+              </p>
+              <p className="font-display text-5xl font-bold brand-gradient-text animate-flip-year">
+                {displayYear}
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <p className="text-sm font-semibold text-slate-900">{QUESTIONS[step].title}</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {QUESTIONS[step].options.map((opt) => (
+                  <button
+                    key={opt}
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => handleSelect(QUESTIONS[step].key, opt)}
+                    className="flex min-h-[46px] items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-4 text-left text-sm font-medium text-slate-800 transition hover:border-violet-400 hover:bg-violet-50 hover:text-violet-900 disabled:opacity-50"
+                  >
+                    <span>{opt}</span>
+                    <ArrowRight className="h-4 w-4 text-slate-400" />
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="app-card p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700">
+                <CalendarClock className="h-5 w-5" />
+              </span>
+              <div>
+                <h2 className="text-base font-bold text-slate-900">New Year 2027 Countdown</h2>
+                <p className="text-xs text-slate-500 flex items-center gap-1">
+                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                  Check-in saved for 2027
+                </p>
+              </div>
+            </div>
+            <span className="font-display text-2xl font-bold brand-gradient-text">2027</span>
+          </div>
+
+          {countdown.reached ? (
+            <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-4 text-center">
+              <p className="text-base font-bold text-emerald-800">Happy New Year 2027!</p>
+              <p className="text-xs text-emerald-700 mt-1">All live drops and daily bonuses are active.</p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-4 gap-2.5">
+              {[
+                { label: 'Days', value: countdown.days },
+                { label: 'Hours', value: countdown.hours },
+                { label: 'Mins', value: countdown.mins },
+                { label: 'Secs', value: countdown.secs },
+              ].map((item) => (
+                <div
+                  key={item.label}
+                  className="rounded-xl border border-slate-200 bg-slate-50 py-3 px-2 text-center"
+                >
+                  <p className="font-mono text-2xl font-bold text-slate-900 tabular-nums">
+                    {String(item.value).padStart(2, '0')}
+                  </p>
+                  <p className="text-[11px] font-medium text-slate-500 mt-0.5">{item.label}</p>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
-}
+};

@@ -8,7 +8,7 @@
 -- BLOCK 1: TABLES + INDEXES
 -- ============================================================================
 
--- 1. Key-value runtime settings
+-- 1. Key-value runtime settings (dynamic rules, live funds, secondary admins, button-only chat states)
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS users (
   updated_at INTEGER NOT NULL
 );
 
--- 3. Strict 1-account-per-device fingerprint bindings
+-- 3. Strict 1-account-per-device fingerprint bindings (Device Shield)
 CREATE TABLE IF NOT EXISTS device_bindings (
   device_hash TEXT PRIMARY KEY,
   primary_tg_id INTEGER NOT NULL,
@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS force_channels (
   created_at INTEGER NOT NULL
 );
 
--- 5. Tracks channel membership timestamps for strict 30-hour leave penalty
+-- 5. Tracks channel membership timestamps & per-channel join attribution + 30h leave penalty
 CREATE TABLE IF NOT EXISTS channel_joins (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   tg_id INTEGER NOT NULL,
@@ -82,7 +82,7 @@ CREATE TABLE IF NOT EXISTS rc_stock (
   FOREIGN KEY (claimed_by) REFERENCES users(tg_id) ON DELETE SET NULL
 );
 
--- 7. Completed withdrawals (gross=15, fee=5, net=10, masked_code='***XXXXX')
+-- 7. Withdrawals & Payout Queue (pending -> approved/rejected)
 CREATE TABLE IF NOT EXISTS withdrawals (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   tg_id INTEGER NOT NULL,
@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS withdrawals (
   net_rc_value INTEGER NOT NULL,
   rc_code TEXT NOT NULL,
   masked_code TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'approved',
+  status TEXT NOT NULL DEFAULT 'pending',
   created_at INTEGER NOT NULL,
   FOREIGN KEY (tg_id) REFERENCES users(tg_id) ON DELETE CASCADE
 );
@@ -156,8 +156,10 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 CREATE INDEX IF NOT EXISTS idx_users_referrer_id ON users(referrer_id);
 CREATE INDEX IF NOT EXISTS idx_users_device_hash ON users(device_hash);
 CREATE INDEX IF NOT EXISTS idx_channel_joins_tg_left ON channel_joins(tg_id, left_at);
+CREATE INDEX IF NOT EXISTS idx_channel_joins_chat_id ON channel_joins(chat_id);
 CREATE INDEX IF NOT EXISTS idx_rc_stock_status ON rc_stock(status);
 CREATE INDEX IF NOT EXISTS idx_withdrawals_tg_id ON withdrawals(tg_id);
+CREATE INDEX IF NOT EXISTS idx_withdrawals_status ON withdrawals(status);
 CREATE INDEX IF NOT EXISTS idx_broadcast_jobs_status ON broadcast_jobs(status);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_force_channels_stage_active ON force_channels(stage, is_active);
@@ -169,12 +171,16 @@ CREATE INDEX IF NOT EXISTS idx_force_channels_stage_active ON force_channels(sta
 INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES
   ('signup_bonus', '3', strftime('%s', 'now') * 1000),
   ('refer_bonus', '4', strftime('%s', 'now') * 1000),
-  ('min_withdraw', '15', strftime('%s', 'now') * 1000),
-  ('withdraw_fee', '5', strftime('%s', 'now') * 1000),
+  ('bonus_amount', '1', strftime('%s', 'now') * 1000),
+  ('bonus_cooldown_hours', '24', strftime('%s', 'now') * 1000),
+  ('min_withdraw', '10', strftime('%s', 'now') * 1000),
+  ('withdraw_amount', '10', strftime('%s', 'now') * 1000),
+  ('withdraw_fee', '0', strftime('%s', 'now') * 1000),
   ('net_rc_value', '10', strftime('%s', 'now') * 1000),
   ('leave_penalty', '1', strftime('%s', 'now') * 1000),
   ('leave_window_hours', '30', strftime('%s', 'now') * 1000),
   ('device_verify_enabled', '1', strftime('%s', 'now') * 1000),
   ('logs_channel_id', '', strftime('%s', 'now') * 1000),
-  ('total_funds', '0', strftime('%s', 'now') * 1000),
+  ('total_funds', '650', strftime('%s', 'now') * 1000),
+  ('extra_admin_ids', '', strftime('%s', 'now') * 1000),
   ('maintenance_mode', '0', strftime('%s', 'now') * 1000);

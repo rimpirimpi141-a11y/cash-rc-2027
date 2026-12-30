@@ -22,8 +22,8 @@ export function initTelegramWebApp() {
   if (tg) {
     tg.ready?.();
     tg.expand?.();
-    tg.setHeaderColor?.('#06070d');
-    tg.setBackgroundColor?.('#06070d');
+    tg.setHeaderColor?.('#f6f8fc');
+    tg.setBackgroundColor?.('#f6f8fc');
   }
 }
 

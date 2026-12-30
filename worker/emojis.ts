@@ -1,6 +1,6 @@
 // Centralized Telegram custom emoji IDs for CASH RC 2027.
 // Every <tg-emoji emoji-id="ID">...</tg-emoji> uses a valid single Unicode emoji fallback
-// (non-emoji text like "." triggers Telegram 400 ENTITY_TEXT_INVALID).
+// (non-emoji text triggers Telegram 400 ENTITY_TEXT_INVALID).
 
 export const EMOJI_IDS = {
   banner: ['6104686563994638134', '6105094813521025036', '6105114939737773682'] as const,
@@ -73,8 +73,22 @@ export function escapeHtml(input: unknown): string {
     .replace(/"/g, '&quot;');
 }
 
+/**
+ * Formats an attractive Telegram quote/blockquote log entry with safe HTML escaping.
+ */
+export function tgQuoteLog(title: string, lines: string[], iconId: string = EMOJI_IDS.bell): string {
+  const safeLines = lines.map((l) => l.trim()).filter(Boolean).join('\n');
+  return `${tgEmoji(iconId)} <b>${escapeHtml(title)}</b>\n<blockquote>${safeLines}</blockquote>`;
+}
+
 export function isTelegramEntityError(description: string): boolean {
   return /ENTITY_TEXT_INVALID|CUSTOM_EMOJI_INVALID|DOCUMENT_INVALID|can't parse entities|parse entities/i.test(
+    description,
+  );
+}
+
+export function isTelegramButtonStyleError(description: string): boolean {
+  return /BUTTON_CUSTOM_EMOJI_INVALID|BUTTON_STYLE_INVALID|STYLE_INVALID|CUSTOM_EMOJI|wrong type of the web page content|Bad Request: can't parse reply keyboard|reply_markup/i.test(
     description,
   );
 }
@@ -86,6 +100,7 @@ export function isTelegramEntityError(description: string): boolean {
 export function stripTelegramHtml(html: string): string {
   return html
     .replace(/<tg-emoji\b[^>]*>([\s\S]*?)<\/tg-emoji>/gi, '$1')
+    .replace(/<\/?blockquote[^>]*>/gi, '\n')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/?[^>]+>/g, '')
     .replace(/&lt;/g, '<')
@@ -93,5 +108,6 @@ export function stripTelegramHtml(html: string): string {
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .replace(/&amp;/g, '&')
+    .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
