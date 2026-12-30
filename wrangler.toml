@@ -21,7 +21,7 @@ not_found_handling = "single-page-application"
 # Configure BOT_TOKEN and WEBHOOK_SECRET in Cloudflare Dashboard -> Settings -> Variables and Secrets.
 [vars]
 ADMIN_IDS = "8838351233"
-BOT_USERNAME = "CashRC2027Bot"
+BOT_USERNAME = "cashrc2027app"
 MINI_APP_URL = "https://cashrc2027.ai.studio"
 TMA_URL = "https://cashrc2027.ai.studio"
 

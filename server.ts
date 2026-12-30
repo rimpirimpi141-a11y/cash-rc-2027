@@ -10,7 +10,7 @@ dotenv.config();
 const PORT = Number(process.env.PORT || 3000);
 const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
 const BOT_HANDLE = '@cashrc2027app';
-const REFERRAL_BOT_USERNAME = 'CashRC2027Bot';
+const REFERRAL_BOT_USERNAME = 'cashrc2027app';
 const DEFAULT_MINI_APP_URL = 'https://cashrc2027.ai.studio';
 const DEFAULT_WORKER_API_BASE = 'https://cash-rc-2027.rimpirimpi141.workers.dev';
 
@@ -28,19 +28,6 @@ const WORKER_API_BASE = (
   .replace(/\/api$/i, '');
 
 function getBotUsername(): string {
-  const cleaned = (process.env.BOT_USERNAME || '')
-    .trim()
-    .replace(/^https?:\/\/(t\.me|telegram\.me)\//i, '')
-    .replace(/^@/, '')
-    .replace(/[/?#].*$/, '')
-    .trim();
-  if (
-    cleaned &&
-    /^[a-zA-Z0-9_]{5,32}$/.test(cleaned) &&
-    cleaned.toLowerCase() !== 'cashrc2027app'
-  ) {
-    return cleaned;
-  }
   return REFERRAL_BOT_USERNAME;
 }
 

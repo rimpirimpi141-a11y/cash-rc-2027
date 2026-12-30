@@ -2,7 +2,7 @@ export const DEFAULT_MINI_APP_URL = 'https://cashrc2027.ai.studio';
 export const DEFAULT_WORKER_API_BASE = 'https://cash-rc-2027.rimpirimpi141.workers.dev';
 export const PRIMARY_ADMIN_ID = 8838351233;
 export const BOT_HANDLE = '@cashrc2027app';
-export const REFERRAL_BOT_USERNAME = 'CashRC2027Bot';
+export const REFERRAL_BOT_USERNAME = 'cashrc2027app';
 export const REFERRAL_LINK_BASE = `https://t.me/${REFERRAL_BOT_USERNAME}`;
 
 export interface Env {
@@ -46,24 +46,10 @@ export function getAllowedOrigins(env?: Pick<Env, 'MINI_APP_URL' | 'TMA_URL'>): 
 }
 
 /**
- * Resolves the canonical Telegram bot username used in t.me deep-links.
- * Guards against accidentally setting BOT_USERNAME to "@cashrc2027app" or a full URL.
+ * Returns the canonical Telegram bot username used in t.me deep-links.
+ * Strictly locked to "cashrc2027app" so stale overrides never break referral links.
  */
-export function getBotUsername(env?: Pick<Env, 'BOT_USERNAME'>): string {
-  const cleaned = (env?.BOT_USERNAME || '')
-    .trim()
-    .replace(/^https?:\/\/(t\.me|telegram\.me)\//i, '')
-    .replace(/^@/, '')
-    .replace(/[/?#].*$/, '')
-    .trim();
-
-  if (
-    cleaned &&
-    /^[a-zA-Z0-9_]{5,32}$/.test(cleaned) &&
-    cleaned.toLowerCase() !== 'cashrc2027app'
-  ) {
-    return cleaned;
-  }
+export function getBotUsername(_env?: Pick<Env, 'BOT_USERNAME'>): string {
   return REFERRAL_BOT_USERNAME;
 }
 
