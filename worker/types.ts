@@ -1,4 +1,5 @@
 export const DEFAULT_MINI_APP_URL = 'https://cashrc2027.ai.studio';
+export const DEFAULT_WORKER_API_BASE = 'https://cash-rc-2027.rimpirimpi141.workers.dev';
 export const PRIMARY_ADMIN_ID = 8838351233;
 export const BOT_HANDLE = '@cashrc2027app';
 export const REFERRAL_BOT_USERNAME = 'CashRC2027Bot';
@@ -31,6 +32,7 @@ export function getMiniAppUrl(env?: Pick<Env, 'MINI_APP_URL' | 'TMA_URL'>): stri
 export function getAllowedOrigins(env?: Pick<Env, 'MINI_APP_URL' | 'TMA_URL'>): string[] {
   const origins = new Set<string>([
     'https://cashrc2027.ai.studio',
+    DEFAULT_WORKER_API_BASE,
     'https://web.telegram.org',
     'https://telegram.org',
   ]);

@@ -78,14 +78,16 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
         const allowed = getAllowedOrigins(c.env);
         if (allowed.includes(origin)) return origin;
         try {
+          const parsed = new URL(origin);
           if (origin === new URL(c.req.url).origin) return origin;
+          if (parsed.protocol === 'https:' && parsed.hostname.endsWith('.run.app')) return origin;
         } catch {
           // ignore
         }
         return '';
       },
       allowMethods: ['GET', 'POST', 'OPTIONS'],
-      allowHeaders: ['Content-Type', 'X-Telegram-Init-Data'],
+      allowHeaders: ['Content-Type', 'X-Telegram-Init-Data', 'Cache-Control', 'Pragma'],
       credentials: true,
     }),
   );

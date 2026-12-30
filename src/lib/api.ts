@@ -9,9 +9,30 @@ export function getReferralLink(tgId: number): string {
 }
 
 export const DEFAULT_MINI_APP_URL = 'https://cashrc2027.ai.studio';
+export const DEFAULT_WORKER_API_BASE = 'https://cash-rc-2027.rimpirimpi141.workers.dev';
 export const MINI_APP_URL =
   ((import.meta.env?.VITE_MINI_APP_URL as string | undefined) || '').trim().replace(/\/+$/, '') ||
   DEFAULT_MINI_APP_URL;
+
+function resolveApiOrigin(): string {
+  const configured = ((import.meta.env?.VITE_API_BASE_URL as string | undefined) || '')
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/api$/i, '');
+  if (configured) return configured;
+
+  try {
+    const workerOrigin = new URL(DEFAULT_WORKER_API_BASE).origin;
+    if (window.location.origin === workerOrigin) {
+      return '';
+    }
+    return workerOrigin;
+  } catch {
+    return DEFAULT_WORKER_API_BASE;
+  }
+}
+
+export const WORKER_API_URL = `${resolveApiOrigin() || DEFAULT_WORKER_API_BASE}/api`;
 
 interface TelegramWebAppUser {
   id?: number;
@@ -98,7 +119,6 @@ export async function waitForTelegramContext(timeoutMs = 1500): Promise<Telegram
     await new Promise<void>((resolve) => window.setTimeout(resolve, 60));
     ctx = readTelegramContext();
     if (ctx.initData.length > 0) return ctx;
-    // If SDK is loaded with a real platform and user ID, give it one short extra cycle for initData
     if (ctx.sdkLoaded && ctx.platform !== 'unknown' && ctx.unsafeUserId && Date.now() - started > 500) {
       return ctx;
     }
@@ -130,14 +150,13 @@ export function closeTelegramWebApp(): boolean {
   return false;
 }
 
-export async function apiRequest<T>(
-  path: string,
-  options: RequestInit = {},
+async function performFetch<T>(
+  url: string,
+  options: RequestInit,
   explicitInitData?: string,
 ): Promise<{ ok: boolean; status: number; data: T }> {
-  const apiBase = ((import.meta.env?.VITE_API_BASE_URL as string | undefined) || '').trim().replace(/\/+$/, '');
   const method = (options.method || 'GET').toUpperCase();
-  let targetUrl = path.startsWith('http://') || path.startsWith('https://') ? path : `${apiBase}${path}`;
+  let targetUrl = url;
   if (method === 'GET') {
     const sep = targetUrl.includes('?') ? '&' : '?';
     targetUrl = `${targetUrl}${sep}_t=${Date.now()}`;
@@ -145,7 +164,6 @@ export async function apiRequest<T>(
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'Cache-Control': 'no-cache',
     ...((options.headers as Record<string, string>) || {}),
   };
 
@@ -162,6 +180,35 @@ export async function apiRequest<T>(
 
   const data = (await res.json().catch(() => ({ ok: false, error: 'Invalid server response' }))) as T;
   return { ok: res.ok, status: res.status, data };
+}
+
+/**
+ * Calls the Cloudflare Worker API directly (where BOT_TOKEN and D1 DB live).
+ * Falls back to the same-origin /api proxy only if a restricted WebView blocks the cross-origin call.
+ */
+export async function apiRequest<T>(
+  path: string,
+  options: RequestInit = {},
+  explicitInitData?: string,
+): Promise<{ ok: boolean; status: number; data: T }> {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const isAbsolute = path.startsWith('http://') || path.startsWith('https://');
+  if (isAbsolute) {
+    return performFetch<T>(path, options, explicitInitData);
+  }
+
+  const primaryOrigin = resolveApiOrigin();
+  const primaryUrl = `${primaryOrigin}${normalizedPath}`;
+
+  try {
+    return await performFetch<T>(primaryUrl, options, explicitInitData);
+  } catch (err) {
+    // If cross-origin request to the Worker failed in a strict WebView, retry via same-origin server proxy
+    if (primaryOrigin) {
+      return performFetch<T>(normalizedPath, options, explicitInitData);
+    }
+    throw err;
+  }
 }
 
 function getWebGLRenderer(): string {

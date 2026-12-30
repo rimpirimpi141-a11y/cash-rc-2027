@@ -191,9 +191,11 @@ export function App() {
             ? 'Device Integrity Flagged'
             : status === 'missing_bot_token'
               ? 'Server Configuration Required'
-              : status === 'invalid_init_data'
-                ? 'Session Verification Failed'
-                : 'Verification Failed',
+              : status === 'worker_unreachable'
+                ? 'Verification Service Unavailable'
+                : status === 'invalid_init_data'
+                  ? 'Session Verification Failed'
+                  : 'Verification Failed',
       );
       setErrorMessage(
         result.data.error || 'This device could not pass security verification.',
@@ -249,11 +251,13 @@ export function App() {
         setBlockedTitle(
           status === 'missing_bot_token'
             ? 'Server Configuration Required'
-            : status === 'invalid_init_data'
-              ? 'Session Verification Failed'
-              : status === 'banned'
-                ? 'Account Suspended'
-                : 'Verification Unavailable',
+            : status === 'worker_unreachable'
+              ? 'Verification Service Unavailable'
+              : status === 'invalid_init_data'
+                ? 'Session Verification Failed'
+                : status === 'banned'
+                  ? 'Account Suspended'
+                  : 'Verification Unavailable',
         );
         setErrorMessage(
           res.data.error || `Please reopen this verification gate from ${BOT_HANDLE} in Telegram.`,

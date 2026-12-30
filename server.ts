@@ -12,9 +12,20 @@ const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
 const BOT_HANDLE = '@cashrc2027app';
 const REFERRAL_BOT_USERNAME = 'CashRC2027Bot';
 const DEFAULT_MINI_APP_URL = 'https://cashrc2027.ai.studio';
+const DEFAULT_WORKER_API_BASE = 'https://cash-rc-2027.rimpirimpi141.workers.dev';
+
 const MINI_APP_URL = (process.env.MINI_APP_URL || process.env.TMA_URL || DEFAULT_MINI_APP_URL)
   .trim()
   .replace(/\/+$/, '');
+
+const WORKER_API_BASE = (
+  process.env.WORKER_API_URL ||
+  process.env.VITE_API_BASE_URL ||
+  DEFAULT_WORKER_API_BASE
+)
+  .trim()
+  .replace(/\/+$/, '')
+  .replace(/\/api$/i, '');
 
 function getBotUsername(): string {
   const cleaned = (process.env.BOT_USERNAME || '')
@@ -37,6 +48,7 @@ const BOT_LINK = `https://t.me/${getBotUsername()}`;
 
 const ALLOWED_ORIGINS = new Set<string>([
   'https://cashrc2027.ai.studio',
+  DEFAULT_WORKER_API_BASE,
   'https://web.telegram.org',
   'https://telegram.org',
   ...(() => {
@@ -76,11 +88,11 @@ interface PreviewUserRec {
   device_hash: string | null;
 }
 
-// Ephemeral in-memory state strictly for local preview parity (zero balances, zero wallet endpoints)
+// Local fallback state only if WORKER_API_BASE is unreachable AND BOT_TOKEN is set locally
 const DEVICE_SALT = crypto.randomBytes(32).toString('hex');
 let globalDeviceEpoch = 1;
-const previewUsers = new Map<number, PreviewUserRec>();
-const deviceBindings = new Map<string, DeviceBindingRec>();
+const fallbackUsers = new Map<number, PreviewUserRec>();
+const fallbackBindings = new Map<string, DeviceBindingRec>();
 
 function sha256Hex(input: string): string {
   return crypto.createHash('sha256').update(input).digest('hex');
@@ -96,12 +108,8 @@ function evaluateDeviceRisk(userAgent: string, signals: DeviceSignals): string |
   const ua = userAgent.toLowerCase();
   const renderer = (signals.renderer || '').toLowerCase();
 
-  if (signals.webdriver === true) {
-    return 'Automated browser / webdriver detected';
-  }
-  if (signals.emulatorHint === true) {
-    return 'Emulator environment heuristic triggered';
-  }
+  if (signals.webdriver === true) return 'Automated browser / webdriver detected';
+  if (signals.emulatorHint === true) return 'Emulator environment heuristic triggered';
   if (/bluestacks|noxplayer|genymotion|memu|ldplayer|android sdk built for x86|vbox86/.test(ua)) {
     return 'Emulator signature detected in User-Agent';
   }
@@ -119,7 +127,7 @@ function extractInitData(req: Request, bodyInitData?: string): string {
   return raw.replace(/^[?#]+/, '');
 }
 
-function verifyTelegramInitData(
+function verifyTelegramInitDataLocal(
   initData: string,
   token: string,
   maxAgeSeconds = 86400,
@@ -156,49 +164,42 @@ function verifyTelegramInitData(
   }
 }
 
-function authenticateTelegramRequest(initData: string): {
-  ok: boolean;
-  httpStatus?: number;
-  statusCode?: 'missing_init_data' | 'missing_bot_token' | 'invalid_init_data';
-  user?: { id: number; first_name: string; username: string | null };
-  error?: string;
-} {
-  if (!initData) {
-    return {
+/**
+ * Proxies Device Verification requests directly to the Cloudflare Worker API
+ * where BOT_TOKEN and D1 database (cash_rc_2027_db) are bound.
+ */
+async function proxyToWorker(
+  workerPath: '/api/device/status' | '/api/device/verify',
+  req: Request,
+  initData: string,
+  payload: Record<string, unknown>,
+): Promise<{ reached: boolean; status?: number; body?: Record<string, unknown> }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const res = await fetch(`${WORKER_API_BASE}${workerPath}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Telegram-Init-Data': initData,
+        'User-Agent': String(req.headers['user-agent'] || 'TelegramWebApp'),
+        ...(req.headers.origin ? { Origin: String(req.headers.origin) } : {}),
+      },
+      body: JSON.stringify({ ...payload, initData }),
+      signal: controller.signal,
+    });
+    const body = (await res.json().catch(() => ({
       ok: false,
-      httpStatus: 401,
-      statusCode: 'missing_init_data',
-      error: `Open this verification gate from ${BOT_HANDLE} in Telegram.`,
-    };
+      error: 'Invalid response from verification worker.',
+    }))) as Record<string, unknown>;
+    return { reached: true, status: res.status, body };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn(`[proxy] Worker ${workerPath} unreachable:`, message);
+    return { reached: false };
+  } finally {
+    clearTimeout(timer);
   }
-
-  if (!BOT_TOKEN) {
-    return {
-      ok: false,
-      httpStatus: 503,
-      statusCode: 'missing_bot_token',
-      error: 'Verification service is missing BOT_TOKEN in server settings.',
-    };
-  }
-
-  const verified = verifyTelegramInitData(initData, BOT_TOKEN);
-  if (!verified.ok || !verified.user) {
-    return {
-      ok: false,
-      httpStatus: 401,
-      statusCode: 'invalid_init_data',
-      error: verified.error || 'Telegram session could not be verified. Reopen from the bot.',
-    };
-  }
-
-  return {
-    ok: true,
-    user: {
-      id: verified.user.id,
-      first_name: verified.user.first_name || 'Member',
-      username: verified.user.username || null,
-    },
-  };
 }
 
 const app = express();
@@ -218,7 +219,7 @@ api.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-Telegram-Init-Data');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-Telegram-Init-Data,Cache-Control,Pragma');
   }
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
   res.setHeader('Pragma', 'no-cache');
@@ -232,146 +233,206 @@ api.use((req: Request, res: Response, next: NextFunction) => {
 api.get('/health', (_req: Request, res: Response) => {
   res.json({
     ok: true,
-    mode: 'device-verification-only',
+    mode: 'device-verification-only-proxy',
     bot_handle: BOT_HANDLE,
     bot_username: getBotUsername(),
     bot_link: BOT_LINK,
     referral_base: `${BOT_LINK}?start=ref_`,
     mini_app_url: MINI_APP_URL,
+    worker_api_url: `${WORKER_API_BASE}/api`,
   });
 });
 
-api.post('/device/status', (req: Request, res: Response) => {
-  const body = (req.body || {}) as { initData?: string };
+api.post('/device/status', async (req: Request, res: Response) => {
+  const body = (req.body || {}) as Record<string, unknown> & { initData?: string };
   const initData = extractInitData(req, body.initData);
-  const auth = authenticateTelegramRequest(initData);
-  if (!auth.ok || !auth.user) {
-    res.status(auth.httpStatus || 401).json({
+
+  if (!initData) {
+    res.status(401).json({
       ok: false,
-      status: auth.statusCode || 'invalid_init_data',
+      status: 'missing_init_data',
       bot_handle: BOT_HANDLE,
       bot_link: BOT_LINK,
-      error: auth.error || 'Unauthorized',
+      error: `Open this verification gate from ${BOT_HANDLE} in Telegram.`,
     });
     return;
   }
 
-  let user = previewUsers.get(auth.user.id);
-  if (!user) {
-    user = {
-      tg_id: auth.user.id,
-      first_name: auth.user.first_name,
-      username: auth.user.username,
+  // Primary path: validate & check D1 directly on Cloudflare Worker (no BOT_TOKEN needed here)
+  const proxied = await proxyToWorker('/api/device/status', req, initData, body);
+  if (proxied.reached && proxied.status && proxied.body) {
+    res.status(proxied.status).json(proxied.body);
+    return;
+  }
+
+  // Fallback only if Worker is unreachable AND BOT_TOKEN is configured locally
+  if (BOT_TOKEN) {
+    const verified = verifyTelegramInitDataLocal(initData, BOT_TOKEN);
+    if (!verified.ok || !verified.user) {
+      res.status(401).json({
+        ok: false,
+        status: 'invalid_init_data',
+        bot_handle: BOT_HANDLE,
+        bot_link: BOT_LINK,
+        error: verified.error || 'Telegram session could not be verified.',
+      });
+      return;
+    }
+    let user = fallbackUsers.get(verified.user.id);
+    if (!user) {
+      user = {
+        tg_id: verified.user.id,
+        first_name: verified.user.first_name || 'Member',
+        username: verified.user.username || null,
+        device_verified: false,
+        device_epoch: 0,
+        device_hash: null,
+      };
+      fallbackUsers.set(user.tg_id, user);
+    }
+    res.json({
+      ok: true,
+      channels_passed: true,
+      already_verified: user.device_verified && user.device_epoch === globalDeviceEpoch,
+      device_epoch: globalDeviceEpoch,
+      bot_handle: BOT_HANDLE,
+      bot_link: BOT_LINK,
+      first_name: user.first_name,
+    });
+    return;
+  }
+
+  res.status(502).json({
+    ok: false,
+    status: 'worker_unreachable',
+    bot_handle: BOT_HANDLE,
+    bot_link: BOT_LINK,
+    error: 'Could not reach the Cloudflare verification Worker. Please retry in a moment.',
+  });
+});
+
+api.post('/device/verify', async (req: Request, res: Response) => {
+  const body = (req.body || {}) as Record<string, unknown> & { initData?: string } & DeviceSignals;
+  const initData = extractInitData(req, body.initData);
+
+  if (!initData) {
+    res.status(401).json({
+      ok: false,
+      status: 'missing_init_data',
+      bot_handle: BOT_HANDLE,
+      bot_link: BOT_LINK,
+      error: `Open this verification gate from ${BOT_HANDLE} in Telegram.`,
+    });
+    return;
+  }
+
+  // Primary path: bind device in D1 & unlock bot directly via Cloudflare Worker
+  const proxied = await proxyToWorker('/api/device/verify', req, initData, body);
+  if (proxied.reached && proxied.status && proxied.body) {
+    res.status(proxied.status).json(proxied.body);
+    return;
+  }
+
+  if (BOT_TOKEN) {
+    const verified = verifyTelegramInitDataLocal(initData, BOT_TOKEN);
+    if (!verified.ok || !verified.user) {
+      res.status(401).json({
+        ok: false,
+        status: 'invalid_init_data',
+        bot_handle: BOT_HANDLE,
+        bot_link: BOT_LINK,
+        error: verified.error || 'Invalid Telegram authentication.',
+      });
+      return;
+    }
+
+    const rawFp = String(body.fingerprint || '').trim();
+    if (rawFp.length < 10) {
+      res.status(400).json({ ok: false, error: 'Missing device hardware signals.' });
+      return;
+    }
+
+    const userAgent = String(req.headers['user-agent'] || 'unknown');
+    const saltedDeviceHash = sha256Hex(`${DEVICE_SALT}|${rawFp}`);
+    const uaHash = sha256Hex(`${DEVICE_SALT}|${userAgent}`);
+    const maskedDevice = maskDeviceHash(saltedDeviceHash);
+    const now = Date.now();
+
+    const flaggedReason = evaluateDeviceRisk(userAgent, body);
+    if (flaggedReason) {
+      fallbackBindings.set(saltedDeviceHash, {
+        device_hash: saltedDeviceHash,
+        primary_tg_id: verified.user.id,
+        flagged: 1,
+        user_agent_hash: uaHash,
+        created_at: now,
+        last_seen_at: now,
+      });
+      res.status(403).json({
+        ok: false,
+        status: 'flagged',
+        bot_handle: BOT_HANDLE,
+        bot_link: BOT_LINK,
+        masked_device: maskedDevice,
+        error: `${flaggedReason}. Please verify from a real mobile device.`,
+      });
+      return;
+    }
+
+    const existing = fallbackBindings.get(saltedDeviceHash);
+    if (existing && existing.primary_tg_id !== verified.user.id) {
+      existing.flagged = 1;
+      existing.last_seen_at = now;
+      res.status(403).json({
+        ok: false,
+        status: 'duplicate',
+        bot_handle: BOT_HANDLE,
+        bot_link: BOT_LINK,
+        masked_device: maskedDevice,
+        error: 'This device is already bound to another account.',
+      });
+      return;
+    }
+
+    fallbackBindings.set(saltedDeviceHash, {
+      device_hash: saltedDeviceHash,
+      primary_tg_id: verified.user.id,
+      flagged: 0,
+      user_agent_hash: uaHash,
+      created_at: existing?.created_at || now,
+      last_seen_at: now,
+    });
+
+    const user = fallbackUsers.get(verified.user.id) || {
+      tg_id: verified.user.id,
+      first_name: verified.user.first_name || 'Member',
+      username: verified.user.username || null,
       device_verified: false,
       device_epoch: 0,
       device_hash: null,
     };
-    previewUsers.set(user.tg_id, user);
+    user.device_verified = true;
+    user.device_epoch = globalDeviceEpoch;
+    user.device_hash = saltedDeviceHash;
+    fallbackUsers.set(user.tg_id, user);
+
+    res.json({
+      ok: true,
+      status: 'verified',
+      masked_device: maskedDevice,
+      device_epoch: globalDeviceEpoch,
+      bot_handle: BOT_HANDLE,
+      bot_link: BOT_LINK,
+    });
+    return;
   }
 
-  res.json({
-    ok: true,
-    channels_passed: true,
-    already_verified: user.device_verified && user.device_epoch === globalDeviceEpoch,
-    device_epoch: globalDeviceEpoch,
+  res.status(502).json({
+    ok: false,
+    status: 'worker_unreachable',
     bot_handle: BOT_HANDLE,
     bot_link: BOT_LINK,
-    first_name: user.first_name,
-  });
-});
-
-api.post('/device/verify', (req: Request, res: Response) => {
-  const body = (req.body || {}) as { initData?: string } & DeviceSignals;
-  const initData = extractInitData(req, body.initData);
-  const auth = authenticateTelegramRequest(initData);
-  if (!auth.ok || !auth.user) {
-    res.status(auth.httpStatus || 401).json({
-      ok: false,
-      status: auth.statusCode || 'invalid_init_data',
-      bot_handle: BOT_HANDLE,
-      bot_link: BOT_LINK,
-      error: auth.error || 'Invalid Telegram authentication.',
-    });
-    return;
-  }
-
-  const rawFp = String(body.fingerprint || '').trim();
-  if (rawFp.length < 10) {
-    res.status(400).json({ ok: false, error: 'Missing device hardware signals.' });
-    return;
-  }
-
-  const userAgent = String(req.headers['user-agent'] || 'unknown');
-  const saltedDeviceHash = sha256Hex(`${DEVICE_SALT}|${rawFp}`);
-  const uaHash = sha256Hex(`${DEVICE_SALT}|${userAgent}`);
-  const maskedDevice = maskDeviceHash(saltedDeviceHash);
-  const now = Date.now();
-
-  const flaggedReason = evaluateDeviceRisk(userAgent, body);
-  if (flaggedReason) {
-    deviceBindings.set(saltedDeviceHash, {
-      device_hash: saltedDeviceHash,
-      primary_tg_id: auth.user.id,
-      flagged: 1,
-      user_agent_hash: uaHash,
-      created_at: now,
-      last_seen_at: now,
-    });
-    res.status(403).json({
-      ok: false,
-      status: 'flagged',
-      bot_handle: BOT_HANDLE,
-      bot_link: BOT_LINK,
-      masked_device: maskedDevice,
-      error: `${flaggedReason}. Please verify from a real mobile device.`,
-    });
-    return;
-  }
-
-  const existing = deviceBindings.get(saltedDeviceHash);
-  if (existing && existing.primary_tg_id !== auth.user.id) {
-    existing.flagged = 1;
-    existing.last_seen_at = now;
-    res.status(403).json({
-      ok: false,
-      status: 'duplicate',
-      bot_handle: BOT_HANDLE,
-      bot_link: BOT_LINK,
-      masked_device: maskedDevice,
-      error: 'This device is already bound to another account.',
-    });
-    return;
-  }
-
-  deviceBindings.set(saltedDeviceHash, {
-    device_hash: saltedDeviceHash,
-    primary_tg_id: auth.user.id,
-    flagged: 0,
-    user_agent_hash: uaHash,
-    created_at: existing?.created_at || now,
-    last_seen_at: now,
-  });
-
-  const user = previewUsers.get(auth.user.id) || {
-    tg_id: auth.user.id,
-    first_name: auth.user.first_name,
-    username: auth.user.username,
-    device_verified: false,
-    device_epoch: 0,
-    device_hash: null,
-  };
-  user.device_verified = true;
-  user.device_epoch = globalDeviceEpoch;
-  user.device_hash = saltedDeviceHash;
-  previewUsers.set(user.tg_id, user);
-
-  res.json({
-    ok: true,
-    status: 'verified',
-    masked_device: maskedDevice,
-    device_epoch: globalDeviceEpoch,
-    bot_handle: BOT_HANDLE,
-    bot_link: BOT_LINK,
+    error: 'Could not reach the Cloudflare verification Worker. Please retry in a moment.',
   });
 });
 
