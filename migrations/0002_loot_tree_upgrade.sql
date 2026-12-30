@@ -10,6 +10,7 @@ INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES
   ('bonus_amount', '1', strftime('%s', 'now') * 1000),
   ('bonus_cooldown_hours', '24', strftime('%s', 'now') * 1000),
   ('withdraw_amount', '10', strftime('%s', 'now') * 1000),
+  ('device_epoch', '1', strftime('%s', 'now') * 1000),
   ('extra_admin_ids', '', strftime('%s', 'now') * 1000);
 
 -- Align default withdrawal economics to clean ₹10 per withdrawal (no fake starting funds pool)

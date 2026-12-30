@@ -1,7 +1,7 @@
 import { webhookCallback } from 'grammy';
 import { Hono } from 'hono';
 import { createApiRouter } from './api';
-import { createBot, syncMiniAppMenuButton } from './bot';
+import { createBot, removePersistentMenuButton } from './bot';
 import { checkBotAdminInChannel, processBroadcastQueueTick } from './db';
 import { getMiniAppUrl, type Env, type ForceChannelRow } from './types';
 
@@ -37,7 +37,7 @@ function checkRequiredBindings(env: Env): { ok: true } | { ok: false; missing: s
   return missing.length === 0 ? { ok: true } : { ok: false, missing };
 }
 
-// Mount Telegram Mini App REST API (guards against missing DB binding cleanly)
+// Mount strictly Device-Verification-Only REST API (guards against missing DB binding cleanly)
 app.use('/api/*', async (c, next) => {
   if (!c.env.DB) {
     console.error('[api] Missing D1 binding: DB (cash_rc_2027_db)');
@@ -68,6 +68,7 @@ app.get('/webhook', (c) => {
   return c.json({
     ok: true,
     status: 'ready',
+    mode: 'bot-first-device-gate',
     webhook_secret_enabled: secretEnabled,
     payout_mode: 'instant_stock',
     allowed_updates: ['message', 'callback_query', 'chat_member', 'my_chat_member', 'chat_join_request'],
@@ -108,7 +109,7 @@ app.post('/webhook', async (c) => {
   }
 });
 
-// Serve built Vite Mini App static assets via Cloudflare Workers ASSETS binding
+// Serve built Vite Device Verification Gate static assets via Cloudflare Workers ASSETS binding
 app.all('*', async (c) => {
   if (c.env.ASSETS) {
     return c.env.ASSETS.fetch(c.req.raw);
@@ -121,7 +122,7 @@ export default {
 
   // Cron Trigger: processes queued broadcast batches (~25 msg/sec),
   // continuously audits bot admin health across active force channels (every 2 min),
-  // and keeps the Telegram WebApp Menu Button synced to MINI_APP_URL.
+  // and ensures the persistent Telegram WebApp Menu Button stays disabled.
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       (async () => {
@@ -136,7 +137,7 @@ export default {
 
           const minute = new Date(controller.scheduledTime).getUTCMinutes();
           if (minute === 0) {
-            await syncMiniAppMenuButton(env);
+            await removePersistentMenuButton(env);
           }
           if (minute % 2 === 0) {
             const { results } = await env.DB

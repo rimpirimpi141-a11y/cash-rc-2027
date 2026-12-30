@@ -6,6 +6,7 @@ import {
   claimDailyBonus,
   clearChatState,
   creditVerifiedSignupAndReferral,
+  deleteSetting,
   getActiveChannels,
   getAllAdminIds,
   getBonusStatus,
@@ -17,12 +18,16 @@ import {
   getUser,
   handleChannelLeavePenalty,
   isAdminUser,
+  isUserDeviceVerified,
   logAudit,
+  logNewUserJoined,
   performHardReset,
   processBroadcastQueueTick,
   processInstantStockWithdrawal,
   recordJoinRequest,
   redeemGiftcode,
+  resetAllDeviceVerifications,
+  resetSingleUserDevice,
   resolveAndSaveForceChannel,
   runDeepSelfTest,
   sendLogChannelEvent,
@@ -57,13 +62,9 @@ type ButtonStyle = 'primary' | 'success' | 'danger';
 type StyledKeyboardButton = KeyboardButton & { style?: ButtonStyle; icon_custom_emoji_id?: string };
 type StyledInlineButton = InlineKeyboardButton & { style?: ButtonStyle; icon_custom_emoji_id?: string };
 
-// Strict SINGLE premium emoji per button: clean text only (no duplicate static Unicode emoji prefixes!)
+// Strict SINGLE premium emoji per button: clean text only (zero duplicate static Unicode emojis)
 function replyBtn(text: string, style: ButtonStyle, iconId: string): StyledKeyboardButton {
   return { text, style, icon_custom_emoji_id: iconId };
-}
-
-function replyWebAppBtn(text: string, url: string, style: ButtonStyle, iconId: string): StyledKeyboardButton {
-  return { text, web_app: { url }, style, icon_custom_emoji_id: iconId };
 }
 
 function inlineCbBtn(text: string, callback_data: string, style: ButtonStyle, iconId?: string): StyledInlineButton {
@@ -96,8 +97,8 @@ function stripMarkupStyles(markup: unknown): unknown {
   return clone;
 }
 
-function mainReplyMarkup(env: Env, isAdmin: boolean) {
-  const miniAppUrl = getMiniAppUrl(env);
+// Bot-first Main Menu: NO permanent "Open App" button! Replaced with "Live Funds".
+export function mainReplyMarkup(isAdmin: boolean) {
   const keyboard: StyledKeyboardButton[][] = [
     [
       replyBtn('My Vault', 'primary', EMOJI_IDS.balance),
@@ -108,28 +109,44 @@ function mainReplyMarkup(env: Env, isAdmin: boolean) {
       replyBtn('Gift Code', 'primary', EMOJI_IDS.gift),
     ],
     [
-      replyBtn('Leaderboard', 'primary', EMOJI_IDS.hundred),
-      replyBtn('Bonus', 'success', EMOJI_IDS.bolt),
+      replyBtn('Bonus & Rules', 'success', EMOJI_IDS.bolt),
+      replyBtn('Live Funds', 'primary', EMOJI_IDS.hundred),
     ],
   ];
-  if (isSafeExternalUrl(miniAppUrl)) {
-    keyboard.push([replyWebAppBtn('Open App', miniAppUrl, 'success', EMOJI_IDS.fire)]);
-  }
   if (isAdmin) {
     keyboard.push([replyBtn('Admin Panel', 'danger', EMOJI_IDS.verifiedBadge)]);
   }
   return { keyboard, resize_keyboard: true, is_persistent: true };
 }
 
+// Compact side-by-side Force Channel buttons (2 per row) + single Verify Channels row
 function forceJoinInlineMarkup(channels: ForceChannelRow[]) {
   const rows: StyledInlineButton[][] = [];
-  for (const ch of channels) {
-    if (isSafeExternalUrl(ch.invite_link)) {
-      rows.push([inlineUrlBtn(`Join ${ch.title}`, ch.invite_link, 'primary', EMOJI_IDS.telegram)]);
+  const valid = channels.filter((ch) => isSafeExternalUrl(ch.invite_link));
+
+  for (let i = 0; i < valid.length; i += 2) {
+    const row: StyledInlineButton[] = [];
+    const first = valid[i];
+    const firstLabel = first.title.length > 18 ? `${first.title.slice(0, 16)}..` : first.title;
+    row.push(inlineUrlBtn(firstLabel, first.invite_link, 'primary', EMOJI_IDS.telegram));
+
+    if (i + 1 < valid.length) {
+      const second = valid[i + 1];
+      const secondLabel = second.title.length > 18 ? `${second.title.slice(0, 16)}..` : second.title;
+      row.push(inlineUrlBtn(secondLabel, second.invite_link, 'primary', EMOJI_IDS.telegram));
     }
+    rows.push(row);
   }
-  rows.push([inlineCbBtn('Verify Membership', 'verify_bot_start', 'success', EMOJI_IDS.verifiedGreen)]);
+
+  rows.push([inlineCbBtn('Verify Channels', 'verify_bot_start', 'success', EMOJI_IDS.verifiedGreen)]);
   return { inline_keyboard: rows };
+}
+
+function temporaryVerifyDeviceMarkup(env: Env) {
+  const url = getMiniAppUrl(env);
+  return {
+    inline_keyboard: [[inlineWebAppBtn('Verify Device', url, 'success', EMOJI_IDS.verifiedBadge)]],
+  };
 }
 
 function adminHomeInlineMarkup(unusedStock: number) {
@@ -175,24 +192,86 @@ function backInlineMarkup(backCb = 'adm_home') {
   };
 }
 
-export async function syncMiniAppMenuButton(env: Env): Promise<{ ok: boolean; url: string }> {
-  const url = getMiniAppUrl(env);
-  if (!env.BOT_TOKEN || !isSafeExternalUrl(url)) return { ok: false, url };
+/**
+ * Explicitly disables/removes the persistent Telegram WebApp Menu Button
+ * so users do NOT get a permanent "Open App" shortcut in Telegram.
+ */
+export async function removePersistentMenuButton(env: Env): Promise<{ ok: boolean }> {
+  if (!env.BOT_TOKEN) return { ok: false };
   try {
     const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/setChatMenuButton`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        menu_button: {
-          type: 'web_app',
-          text: 'CASH RC 2027',
-          web_app: { url },
-        },
-      }),
+      body: JSON.stringify({ menu_button: { type: 'default' } }),
     });
-    return { ok: res.ok, url };
+    return { ok: res.ok };
   } catch {
-    return { ok: false, url };
+    return { ok: false };
+  }
+}
+
+/**
+ * Called by POST /api/device/verify immediately after a user completes Device Shield:
+ * 1) Deletes the temporary "Verify Device" WebApp button message so it cannot be reopened.
+ * 2) Credits verified signup/referral bonus once inside D1.
+ * 3) Sends the unlocked Main Bot reply keyboard menu directly into private chat.
+ */
+export async function unlockUserInBotAfterVerify(env: Env, tgId: number): Promise<void> {
+  if (!env.BOT_TOKEN) return;
+
+  // Delete temporary Verify Device message if stored
+  const storedMsgId = Number((await getRawSetting(env.DB, `verify_msg_id:${tgId}`)) || '0');
+  if (storedMsgId > 0) {
+    await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/deleteMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: tgId, message_id: storedMsgId }),
+    }).catch(() => undefined);
+    await deleteSetting(env.DB, `verify_msg_id:${tgId}`);
+  }
+
+  const credited = await creditVerifiedSignupAndReferral(env, tgId);
+  const user = await getUser(env.DB, tgId);
+  if (!user) return;
+  const settings = await getSettings(env.DB);
+  const isAdmin = await isAdminUser(env, tgId);
+
+  const html =
+    `${tgBanner()} <b>Device Verified — Access Unlocked</b>\n` +
+    `<blockquote>` +
+    `Member: <b>${escapeHtml(user.first_name || 'Member')}</b>\n` +
+    (credited.signupCredited ? `Signup Bonus Credited: <b>INR ${settings.signup_bonus}</b>\n` : '') +
+    `Vault Balance: <b>INR ${user.balance}</b>\n` +
+    `Live Funds Pool: <b>INR ${settings.total_funds}</b>\n` +
+    `Referrals: <b>${user.refer_count}</b>` +
+    `</blockquote>\n` +
+    `${tgEmoji(EMOJI_IDS.tap)} Use the menu buttons below to continue in ${BOT_HANDLE}.`;
+
+  const markup = mainReplyMarkup(isAdmin);
+  let res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: tgId,
+      text: html,
+      parse_mode: 'HTML',
+      reply_markup: markup,
+    }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    if (res.status === 400 && (isTelegramButtonStyleError(errText) || isTelegramEntityError(errText))) {
+      await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: tgId,
+          text: stripTelegramHtml(html),
+          reply_markup: stripMarkupStyles(markup),
+        }),
+      }).catch(() => undefined);
+    }
   }
 }
 
@@ -249,6 +328,14 @@ export function createBot(env: Env): Bot {
     if (!match) return;
 
     await recordJoinRequest(env.DB, tgId, match.chat_id);
+    await sendLogChannelEvent(
+      env,
+      tgQuoteLog(
+        'JOIN REQUEST RECORDED',
+        [`User: <code>${tgId}</code>`, `Channel: <b>${escapeHtml(match.title)}</b>`],
+        EMOJI_IDS.telegram,
+      ),
+    );
   });
 
   // Auto-disable Force Channel immediately if the bot loses admin rights
@@ -287,7 +374,7 @@ export function createBot(env: Env): Bot {
     );
   });
 
-  // Track channel joins (per-channel attribution) & strict live leave penalty
+  // Track channel joins (per-channel attribution) & strict live leave penalty + quote log
   bot.on('chat_member', async (ctx) => {
     const update = ctx.chatMember;
     const chatId = String(update.chat.id);
@@ -323,8 +410,38 @@ export function createBot(env: Env): Bot {
     }
   });
 
-  // Live gate enforced on every routine bot action (catches channel leaves immediately!)
-  async function requireGate(ctx: Context, tgId: number): Promise<boolean> {
+  // Helper to send ONLY the temporary Verify Device WebApp button & save its message ID
+  async function promptTemporaryDeviceGate(ctx: Context, tgId: number) {
+    // Delete any stale previous verify message first
+    const oldMsgId = Number((await getRawSetting(env.DB, `verify_msg_id:${tgId}`)) || '0');
+    if (oldMsgId > 0) {
+      await ctx.api.deleteMessage(tgId, oldMsgId).catch(() => undefined);
+    }
+
+    const sent = await ctx.reply(
+      `${tgBanner()} <b>One-Time Device Verification</b>\n\n` +
+        tgQuoteLog(
+          'DEVICE SHIELD REQUIRED',
+          [
+            'Force channels verified!',
+            'Tap <b>Verify Device</b> below to run the one-time security scan.',
+            'Once verified, this button clears automatically and your full menu unlocks.',
+          ],
+          EMOJI_IDS.alertDouble,
+        ),
+      {
+        parse_mode: 'HTML',
+        reply_markup: temporaryVerifyDeviceMarkup(env),
+      },
+    );
+
+    if (sent?.message_id) {
+      await setSetting(env.DB, `verify_msg_id:${tgId}`, String(sent.message_id));
+    }
+  }
+
+  // Strict live gate on every routine button: Force Channels -> Device Shield Epoch -> Allow
+  async function requireFullGate(ctx: Context, tgId: number): Promise<boolean> {
     const user = await getUser(env.DB, tgId);
     if (!user || user.is_banned) {
       await ctx.reply(`${tgEmoji(EMOJI_IDS.errorCross)} Account unavailable. Tap /start to register.`, {
@@ -332,11 +449,12 @@ export function createBot(env: Env): Bot {
       });
       return false;
     }
+
     const gate = await verifyUserForceChannels(env, tgId, 'bot_start');
     if (!gate.passed) {
       await ctx.reply(
         tgQuoteLog(
-          'JOIN REQUIRED CHANNELS',
+          'RE-JOIN REQUIRED CHANNELS',
           gate.missing.map((c, idx) => `${idx + 1}. <b>${escapeHtml(c.title)}</b>`),
           EMOJI_IDS.warningTriangle,
         ),
@@ -347,6 +465,14 @@ export function createBot(env: Env): Bot {
       );
       return false;
     }
+
+    const settings = await getSettings(env.DB);
+    const verified = await isUserDeviceVerified(env.DB, user, settings);
+    if (!verified) {
+      await promptTemporaryDeviceGate(ctx, tgId);
+      return false;
+    }
+
     return true;
   }
 
@@ -361,8 +487,8 @@ export function createBot(env: Env): Bot {
       `ADMIN CONTROL · ${BOT_HANDLE}`,
       [
         `Users: <b>${usersRow?.cnt ?? 0}</b> · Unused RC Stock: <b>${stock.totalUnused}</b>`,
-        `Live Funds Pool: <b>INR ${settings.total_funds}</b>`,
-        `Device Shield: <b>${settings.device_verify_enabled ? 'ON' : 'OFF'}</b> · Logs: <code>${escapeHtml(settings.logs_channel_id || 'Unset')}</code>`,
+        `Live Funds Pool: <b>INR ${settings.total_funds}</b> · Device Epoch: <b>v${settings.device_epoch}</b>`,
+        `Shield: <b>${settings.device_verify_enabled ? 'ON' : 'OFF'}</b> · Logs: <code>${escapeHtml(settings.logs_channel_id || 'Unset')}</code>`,
       ],
       EMOJI_IDS.verifiedBadge,
     );
@@ -377,6 +503,7 @@ export function createBot(env: Env): Bot {
   }
 
   // ONLY slash command kept: /start [ref_<tg_id>]
+  // Strict sequence: Force Channels -> Device Verify (temp WebApp button) -> Main Bot Menu
   bot.command('start', async (ctx) => {
     const from = ctx.from;
     if (!from) return;
@@ -391,12 +518,16 @@ export function createBot(env: Env): Bot {
       }
     }
 
-    const { user } = await upsertUserProfile(env.DB, {
+    const { user, isNew } = await upsertUserProfile(env.DB, {
       tg_id: from.id,
       username: from.username,
       first_name: from.first_name,
       referrer_id: referrerId,
     });
+
+    if (isNew) {
+      await logNewUserJoined(env, user);
+    }
 
     if (user.is_banned) {
       await ctx.reply(
@@ -406,6 +537,7 @@ export function createBot(env: Env): Bot {
       return;
     }
 
+    // Stage 1: Force Channels (compact 2-per-row buttons)
     const gate = await verifyUserForceChannels(env, from.id, 'bot_start');
     if (!gate.passed) {
       await ctx.reply(
@@ -413,9 +545,7 @@ export function createBot(env: Env): Bot {
           tgQuoteLog(
             'COMPLETE MEMBERSHIP',
             [
-              ...gate.missing.map((c, idx) => `${idx + 1}. <b>${escapeHtml(c.title)}</b>`),
-              '',
-              'Join all channels above (join requests count too), then tap <b>Verify Membership</b>.',
+              'Join all required channels below (join requests count too), then tap <b>Verify Channels</b>.',
             ],
             EMOJI_IDS.warningTriangle,
           ),
@@ -427,11 +557,18 @@ export function createBot(env: Env): Bot {
       return;
     }
 
+    // Stage 2: One-Time Device Shield Gate (do NOT show main menu yet!)
+    const settings = await getSettings(env.DB);
+    const verified = await isUserDeviceVerified(env.DB, user, settings);
+    if (!verified) {
+      await promptTemporaryDeviceGate(ctx, from.id);
+      return;
+    }
+
+    // Stage 3: Both checks passed -> unlock Main Bot menu
     const credited = await creditVerifiedSignupAndReferral(env, from.id);
     const freshUser = (await getUser(env.DB, from.id))!;
-    const settings = await getSettings(env.DB);
     const isAdmin = await isAdminUser(env, from.id);
-    const needsDevice = settings.device_verify_enabled && !freshUser.device_verified;
 
     await ctx.reply(
       `${tgBanner()} <b>Welcome to CASH RC 2027</b>\n` +
@@ -441,12 +578,11 @@ export function createBot(env: Env): Bot {
         `Live Funds Pool: <b>INR ${settings.total_funds}</b>\n` +
         `Referrals: <b>${freshUser.refer_count}</b>` +
         (credited.signupCredited ? `\nSignup Bonus Credited: <b>INR ${settings.signup_bonus}</b>` : '') +
-        (needsDevice ? `\nDevice Shield: <b>Pending — tap Open App to unlock bonuses &amp; payouts</b>` : '') +
         `</blockquote>\n` +
         `${tgEmoji(EMOJI_IDS.tap)} Use the buttons below to navigate ${BOT_HANDLE}.`,
       {
         parse_mode: 'HTML',
-        reply_markup: mainReplyMarkup(env, isAdmin),
+        reply_markup: mainReplyMarkup(isAdmin),
       },
     );
   });
@@ -460,38 +596,44 @@ export function createBot(env: Env): Bot {
       });
       return;
     }
-    const credited = await creditVerifiedSignupAndReferral(env, ctx.from.id);
+
+    await ctx.answerCallbackQuery({ text: 'Channels verified!' });
+    await ctx.deleteMessage().catch(() => undefined);
+
     const user = (await getUser(env.DB, ctx.from.id))!;
     const settings = await getSettings(env.DB);
-    const isAdmin = await isAdminUser(env, ctx.from.id);
-    const needsDevice = settings.device_verify_enabled && !user.device_verified;
+    const verified = await isUserDeviceVerified(env.DB, user, settings);
 
-    await ctx.answerCallbackQuery({ text: 'Verified!' });
-    await ctx.deleteMessage().catch(() => undefined);
+    if (!verified) {
+      await promptTemporaryDeviceGate(ctx, ctx.from.id);
+      return;
+    }
+
+    const credited = await creditVerifiedSignupAndReferral(env, ctx.from.id);
+    const fresh = (await getUser(env.DB, ctx.from.id))!;
+    const isAdmin = await isAdminUser(env, ctx.from.id);
+
     await ctx.reply(
       `${tgBanner()} <b>Membership Verified</b>\n` +
         `<blockquote>` +
         (credited.signupCredited ? `Signup Bonus: <b>INR ${settings.signup_bonus}</b>\n` : '') +
-        `Vault Balance: <b>INR ${user.balance}</b>\n` +
-        (needsDevice
-          ? `Next step: Tap <b>Open App</b> to run your Device Shield scan.`
-          : `All checks passed! Use the menu buttons below.`) +
+        `Vault Balance: <b>INR ${fresh.balance}</b>\n` +
+        `Live Funds Pool: <b>INR ${settings.total_funds}</b>` +
         `</blockquote>`,
       {
         parse_mode: 'HTML',
-        reply_markup: mainReplyMarkup(env, isAdmin),
+        reply_markup: mainReplyMarkup(isAdmin),
       },
     );
   });
 
-  // ==================== MAIN REPLY KEYBOARD HANDLERS (CHAT-FIRST) ====================
+  // ==================== MAIN REPLY KEYBOARD HANDLERS (100% BOT-FIRST) ====================
   bot.hears(/My Vault$/i, async (ctx) => {
     const tgId = ctx.from!.id;
     await clearChatState(env.DB, tgId);
-    if (!(await requireGate(ctx, tgId))) return;
+    if (!(await requireFullGate(ctx, tgId))) return;
     const user = (await getUser(env.DB, tgId))!;
     const settings = await getSettings(env.DB);
-    const needsDevice = settings.device_verify_enabled && !user.device_verified;
 
     await ctx.reply(
       tgQuoteLog(
@@ -501,34 +643,24 @@ export function createBot(env: Env): Bot {
           `Total Earned: <b>INR ${user.total_earned}</b>`,
           `Total Withdrawn: <b>INR ${user.total_withdrawn}</b>`,
           `Referrals: <b>${user.refer_count}</b>`,
-          `Device Shield: <b>${user.device_verified ? 'Verified' : 'Pending in App'}</b>`,
+          `Device Shield: <b>Verified (v${settings.device_epoch})</b>`,
           ...(user.pending_penalty > 0 ? [`Pending Penalty: <b>INR ${user.pending_penalty}</b>`] : []),
           `Live Funds Pool: <b>INR ${settings.total_funds}</b>`,
         ],
         EMOJI_IDS.balance,
       ),
-      {
-        parse_mode: 'HTML',
-        ...(needsDevice
-          ? {
-              reply_markup: {
-                inline_keyboard: [[inlineWebAppBtn('Verify Device in App', getMiniAppUrl(env), 'success', EMOJI_IDS.fire)]],
-              },
-            }
-          : {}),
-      },
+      { parse_mode: 'HTML' },
     );
   });
 
   bot.hears(/Withdraw$/i, async (ctx) => {
     const tgId = ctx.from!.id;
     await clearChatState(env.DB, tgId);
-    if (!(await requireGate(ctx, tgId))) return;
+    if (!(await requireFullGate(ctx, tgId))) return;
     const user = (await getUser(env.DB, tgId))!;
     const settings = await getSettings(env.DB);
     const required = Math.max(settings.min_withdraw, settings.withdraw_amount);
-    const needsDevice = settings.device_verify_enabled && !user.device_verified;
-    const canClaim = !settings.maintenance_mode && !needsDevice && user.balance >= required && settings.total_funds >= settings.withdraw_amount;
+    const canClaim = !settings.maintenance_mode && user.balance >= required && settings.total_funds >= settings.withdraw_amount;
 
     const rows: StyledInlineButton[][] = [];
     if (canClaim) {
@@ -540,9 +672,8 @@ export function createBot(env: Env): Bot {
           EMOJI_IDS.playStorePrimary,
         ),
       ]);
-    } else if (needsDevice) {
-      rows.push([inlineWebAppBtn('Verify Device First', getMiniAppUrl(env), 'primary', EMOJI_IDS.fire)]);
     }
+    rows.push([inlineCbBtn('Withdrawal History', 'usr_wd_history', 'primary', EMOJI_IDS.bell)]);
 
     await ctx.reply(
       tgQuoteLog(
@@ -551,20 +682,21 @@ export function createBot(env: Env): Bot {
           `Vault Balance: <b>INR ${user.balance}</b>`,
           `Withdrawal Amount: <b>INR ${settings.withdraw_amount}</b> (Min INR ${required})`,
           `Live Funds Pool: <b>INR ${settings.total_funds}</b>`,
-          `Device Shield: <b>${needsDevice ? 'Required in App' : 'Verified'}</b>`,
-          `Delivery: <b>Instant code in chat &amp; receipt history</b>`,
+          `Delivery: <b>Instant code in private chat</b>`,
         ],
         EMOJI_IDS.playStorePrimary,
       ),
-      {
-        parse_mode: 'HTML',
-        ...(rows.length ? { reply_markup: { inline_keyboard: rows } } : {}),
-      },
+      { parse_mode: 'HTML', reply_markup: { inline_keyboard: rows } },
     );
   });
 
   bot.callbackQuery('usr_withdraw_instant', async (ctx) => {
-    const res = await processInstantStockWithdrawal(env, ctx.from.id, { sendBotReceipt: false });
+    const tgId = ctx.from.id;
+    if (!(await requireFullGate(ctx, tgId))) {
+      await ctx.answerCallbackQuery({ text: 'Complete verification first', show_alert: true });
+      return;
+    }
+    const res = await processInstantStockWithdrawal(env, tgId, { sendBotReceipt: false });
     if (!res.ok || !res.withdrawal) {
       await ctx.answerCallbackQuery({ text: res.error || 'Payout unavailable', show_alert: true });
       return;
@@ -587,10 +719,25 @@ export function createBot(env: Env): Bot {
     );
   });
 
+  bot.callbackQuery('usr_wd_history', async (ctx) => {
+    const { results } = await env.DB
+      .prepare('SELECT id, gross_amount, net_rc_value, masked_code, status FROM withdrawals WHERE tg_id = ? ORDER BY id DESC LIMIT 8')
+      .bind(ctx.from.id)
+      .all<Pick<WithdrawalRow, 'id' | 'gross_amount' | 'net_rc_value' | 'masked_code' | 'status'>>();
+    const lines = (results || []).map(
+      (w) => `#${w.id} · INR ${w.gross_amount} (RC INR ${w.net_rc_value}) · <code>${escapeHtml(w.masked_code)}</code>`,
+    );
+    await ctx.answerCallbackQuery();
+    await ctx.reply(
+      tgQuoteLog('MY PAYOUT HISTORY', lines.length ? lines : ['No withdrawals yet.'], EMOJI_IDS.bell),
+      { parse_mode: 'HTML' },
+    );
+  });
+
   bot.hears(/Refer$/i, async (ctx) => {
     const tgId = ctx.from!.id;
     await clearChatState(env.DB, tgId);
-    if (!(await requireGate(ctx, tgId))) return;
+    if (!(await requireFullGate(ctx, tgId))) return;
     const user = (await getUser(env.DB, tgId))!;
     const settings = await getSettings(env.DB);
     const refLink = getReferralLink(tgId, env);
@@ -619,39 +766,35 @@ export function createBot(env: Env): Bot {
 
   bot.hears(/Gift Code$/i, async (ctx) => {
     const tgId = ctx.from!.id;
-    if (!(await requireGate(ctx, tgId))) return;
+    if (!(await requireFullGate(ctx, tgId))) return;
     await setChatState(env.DB, tgId, { action: 'user_giftcode' });
     await ctx.reply(
       tgQuoteLog('REDEEM GIFT CODE', ['Send your gift code directly in chat now.'], EMOJI_IDS.gift),
-      {
-        parse_mode: 'HTML',
-        reply_markup: cancelInlineMarkup('usr_cancel_state'),
-      },
+      { parse_mode: 'HTML', reply_markup: cancelInlineMarkup('usr_cancel_state') },
     );
   });
 
-  bot.hears(/Bonus$/i, async (ctx) => {
+  bot.hears(/Bonus & Rules$/i, async (ctx) => {
     const tgId = ctx.from!.id;
     await clearChatState(env.DB, tgId);
-    if (!(await requireGate(ctx, tgId))) return;
-    const user = (await getUser(env.DB, tgId))!;
+    if (!(await requireFullGate(ctx, tgId))) return;
     const settings = await getSettings(env.DB);
     const status = await getBonusStatus(env, tgId);
-    const needsDevice = settings.device_verify_enabled && !user.device_verified;
 
     const kb: StyledInlineButton[][] = [];
-    if (needsDevice) {
-      kb.push([inlineWebAppBtn('Verify Device First', getMiniAppUrl(env), 'primary', EMOJI_IDS.fire)]);
-    } else if (status.canClaim) {
-      kb.push([inlineCbBtn(`Claim INR ${status.amount} Bonus`, 'usr_bonus_claim', 'success', EMOJI_IDS.bolt)]);
+    if (status.canClaim) {
+      kb.push([inlineCbBtn(`Claim INR ${status.amount} Daily Bonus`, 'usr_bonus_claim', 'success', EMOJI_IDS.bolt)]);
     }
 
     await ctx.reply(
       tgQuoteLog(
-        'DAILY BONUS',
+        'BONUS & RULES',
         [
-          `Reward: <b>INR ${status.amount}</b> every <b>${status.cooldownHours}h</b>`,
-          `Status: <b>${needsDevice ? 'Verify Device in App first' : status.canClaim ? 'Ready to claim!' : 'On cooldown'}</b>`,
+          `Daily Bonus: <b>INR ${status.amount}</b> every <b>${status.cooldownHours}h</b> (${status.canClaim ? 'Ready!' : 'On cooldown'})`,
+          `Signup Bonus: <b>INR ${settings.signup_bonus}</b> (once after verification)`,
+          `Referral Bonus: <b>INR ${settings.refer_bonus}</b> per verified join`,
+          `Min Withdrawal: <b>INR ${Math.max(settings.min_withdraw, settings.withdraw_amount)}</b> (Instant code)`,
+          `Leave Penalty: <b>INR ${settings.leave_penalty}</b> if leaving within <b>${settings.leave_window_hours}h</b>`,
         ],
         EMOJI_IDS.bolt,
       ),
@@ -663,6 +806,10 @@ export function createBot(env: Env): Bot {
   });
 
   bot.callbackQuery('usr_bonus_claim', async (ctx) => {
+    if (!(await requireFullGate(ctx, ctx.from.id))) {
+      await ctx.answerCallbackQuery({ text: 'Complete verification first', show_alert: true });
+      return;
+    }
     const res = await claimDailyBonus(env, ctx.from.id);
     if (!res.ok) {
       await ctx.answerCallbackQuery({ text: res.error || 'Bonus unavailable', show_alert: true });
@@ -683,17 +830,39 @@ export function createBot(env: Env): Bot {
     );
   });
 
-  bot.hears(/Leaderboard$/i, async (ctx) => {
-    await clearChatState(env.DB, ctx.from!.id);
-    const { results } = await env.DB
-      .prepare('SELECT tg_id, first_name, refer_count, total_earned FROM users WHERE is_banned = 0 ORDER BY refer_count DESC, total_earned DESC LIMIT 10')
-      .all<{ tg_id: number; first_name: string | null; refer_count: number; total_earned: number }>();
+  // Replaces permanent "Open App" button: Live Funds Pool & Stats inside chat (never exposes raw stock!)
+  bot.hears(/Live Funds$/i, async (ctx) => {
+    const tgId = ctx.from!.id;
+    await clearChatState(env.DB, tgId);
+    if (!(await requireFullGate(ctx, tgId))) return;
+    const settings = await getSettings(env.DB);
+    const stats = await env.DB
+      .prepare(
+        `SELECT
+          (SELECT COUNT(*) FROM users WHERE is_banned = 0) AS active_users,
+          (SELECT COUNT(*) FROM withdrawals WHERE status IN ('completed', 'approved')) AS total_payouts`,
+      )
+      .first<{ active_users: number; total_payouts: number }>();
+    const { results: leaders } = await env.DB
+      .prepare('SELECT tg_id, first_name, refer_count FROM users WHERE is_banned = 0 ORDER BY refer_count DESC, total_earned DESC LIMIT 5')
+      .all<{ tg_id: number; first_name: string | null; refer_count: number }>();
 
-    const lines = (results || []).map(
-      (u, idx) => `${idx + 1}. <b>${escapeHtml(u.first_name || `User ${u.tg_id}`)}</b> — ${u.refer_count} refs · INR ${u.total_earned}`,
+    const capacity = Math.max(0, Math.floor(settings.total_funds / Math.max(1, settings.withdraw_amount)));
+    const topLines = (leaders || []).map(
+      (u, idx) => `${idx + 1}. <b>${escapeHtml(u.first_name || `User ${u.tg_id}`)}</b> — ${u.refer_count} refs`,
     );
+
     await ctx.reply(
-      tgQuoteLog('TOP LEADERBOARD', lines.length ? lines : ['No verified members yet.'], EMOJI_IDS.hundred),
+      tgQuoteLog(
+        'LIVE FUNDS & STATS',
+        [
+          `Live Funds Pool: <b>INR ${settings.total_funds}</b>`,
+          `Withdrawal Size: <b>INR ${settings.withdraw_amount}</b> (Capacity: <b>${capacity}</b> payouts)`,
+          `Active Members: <b>${stats?.active_users ?? 0}</b> · Payouts Delivered: <b>${stats?.total_payouts ?? 0}</b>`,
+          ...(topLines.length ? ['', '<b>Top Referrers:</b>', ...topLines] : []),
+        ],
+        EMOJI_IDS.hundred,
+      ),
       { parse_mode: 'HTML' },
     );
   });
@@ -704,7 +873,7 @@ export function createBot(env: Env): Bot {
     await ctx.deleteMessage().catch(() => undefined);
   });
 
-  // ==================== ADMIN PANEL (STRICT ACCESS CONTROL) ====================
+  // ==================== ADMIN PANEL (STRICT ACCESS CONTROL: 8838351233 + DB ADMINS) ====================
   bot.hears(/Admin Panel$/i, async (ctx) => {
     const tgId = ctx.from!.id;
     await clearChatState(env.DB, tgId);
@@ -726,7 +895,7 @@ export function createBot(env: Env): Bot {
     await ctx.deleteMessage().catch(() => undefined);
   });
 
-  // 1. Instant RC Stock Inventory Manager (Admin ONLY — users never see raw stock counts)
+  // 1. Instant RC Stock Inventory Manager (Admin ONLY)
   bot.callbackQuery('adm_stock', async (ctx) => {
     if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
     const stock = await getRcStockSummary(env.DB);
@@ -823,7 +992,7 @@ export function createBot(env: Env): Bot {
     await setChatState(env.DB, ctx.from.id, { action: 'adm_create_gift' });
     await ctx.answerCallbackQuery();
     await ctx.reply(
-      tgQuoteLog('CREATE GIFT CODE', ['Send in one line:', '<code>CODE REWARD MAX_CLAIMS</code>', 'Example: <code>NEWYEAR2027 5 50</code>'], EMOJI_IDS.gift),
+      tgQuoteLog('CREATE GIFT CODE', ['Send in one line:', '<code>CODE REWARD MAX_CLAIMS</code>'], EMOJI_IDS.gift),
       { parse_mode: 'HTML', reply_markup: cancelInlineMarkup('adm_gifts') },
     );
   });
@@ -896,6 +1065,7 @@ export function createBot(env: Env): Bot {
         'DETAILED STATS',
         [
           `Users: <b>${m?.total_users ?? 0}</b> (Verified: ${m?.verified_users ?? 0})`,
+          `Device Epoch: <b>v${s.device_epoch}</b>`,
           `RC Stock: <b>${stock.totalUnused} unused</b> · ${stock.totalClaimed} claimed`,
           `Instant Payouts Delivered: <b>${m?.completed_wd ?? 0}</b>`,
           `Live Funds Pool: <b>INR ${s.total_funds}</b>`,
@@ -1004,7 +1174,7 @@ export function createBot(env: Env): Bot {
     await renderAdminHome(ctx, true);
   });
 
-  // 7. Universal Force Channels (auto-resolve + join-request tracking + health sync)
+  // 7. Universal Force Channels
   bot.callbackQuery('adm_channels', async (ctx) => {
     if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
     const channels = await getChannelsWithCounts(env.DB);
@@ -1032,18 +1202,14 @@ export function createBot(env: Env): Bot {
     if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
     await ctx.answerCallbackQuery();
     await ctx.editMessageText(
-      tgQuoteLog(
-        'CHOOSE CHANNEL GATE STAGE',
-        ['Select where this channel should be enforced:'],
-        EMOJI_IDS.telegram,
-      ),
+      tgQuoteLog('CHOOSE CHANNEL STAGE', ['Select where this channel should be enforced:'], EMOJI_IDS.telegram),
       {
         parse_mode: 'HTML',
         reply_markup: {
           inline_keyboard: [
             [
               inlineCbBtn('Bot Start Gate', 'adm_ch_stage:bot_start', 'success', EMOJI_IDS.bolt),
-              inlineCbBtn('Mini App Gate', 'adm_ch_stage:app_open', 'primary', EMOJI_IDS.fire),
+              inlineCbBtn('Verify Gate', 'adm_ch_stage:app_open', 'primary', EMOJI_IDS.verifiedBadge),
             ],
             [inlineCbBtn('Back', 'adm_channels', 'danger', EMOJI_IDS.errorCross)],
           ],
@@ -1059,16 +1225,14 @@ export function createBot(env: Env): Bot {
     await ctx.answerCallbackQuery();
     await ctx.reply(
       tgQuoteLog(
-        `ADD ${stage === 'bot_start' ? 'BOT START' : 'MINI APP'} CHANNEL`,
+        `ADD ${stage === 'bot_start' ? 'BOT START' : 'VERIFY GATE'} CHANNEL`,
         [
-          'Send ANY format below (no rigid syntax needed):',
+          'Send ANY format below:',
           '• Numeric ID: <code>-1001234567890</code>',
           '• Username: <code>@mychannel</code>',
           '• Public link: <code>https://t.me/mychannel</code>',
           '• Private invite: <code>https://t.me/+AbCdEf...</code>',
-          '• Or simply forward any message from that channel.',
-          '',
-          'Make sure the bot is already Admin there (join-request channels supported).',
+          '• Or forward any message from that channel.',
         ],
         EMOJI_IDS.telegram,
       ),
@@ -1131,21 +1295,26 @@ export function createBot(env: Env): Bot {
     if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
     const res = await sendLogChannelEvent(
       env,
-      tgQuoteLog('TEST QUOTE LOG', [`Triggered by admin <code>${ctx.from.id}</code>`, `Mini App: ${escapeHtml(getMiniAppUrl(env))}`], EMOJI_IDS.verifiedGreen),
+      tgQuoteLog('TEST QUOTE LOG', [`Triggered by admin <code>${ctx.from.id}</code>`, `Bot: ${BOT_HANDLE}`], EMOJI_IDS.verifiedGreen),
     );
     await ctx.answerCallbackQuery({ text: res.sent ? 'Test log sent!' : `Failed: ${res.error || 'check ID'}`, show_alert: true });
   });
 
-  // 9. Device Shield
+  // 9. Device Shield (Single Reset + Global "Re-Verify All Devices" via device_epoch)
   bot.callbackQuery('adm_devices', async (ctx) => {
     if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
     const s = await getSettings(env.DB);
     const flagged = (await env.DB.prepare('SELECT COUNT(*) AS c FROM device_bindings WHERE flagged = 1').first<{ c: number }>())?.c ?? 0;
+    const bound = (await env.DB.prepare('SELECT COUNT(*) AS c FROM device_bindings').first<{ c: number }>())?.c ?? 0;
     await ctx.answerCallbackQuery();
     await ctx.editMessageText(
       tgQuoteLog(
         'DEVICE SHIELD',
-        [`Enforcement: <b>${s.device_verify_enabled ? 'ON' : 'OFF'}</b>`, `Flagged Duplicate Devices: <b>${flagged}</b>`],
+        [
+          `Enforcement: <b>${s.device_verify_enabled ? 'ON' : 'OFF'}</b>`,
+          `Global Epoch: <b>v${s.device_epoch}</b>`,
+          `Bound Devices: <b>${bound}</b> · Flagged Duplicates: <b>${flagged}</b>`,
+        ],
         EMOJI_IDS.alertDouble,
       ),
       {
@@ -1159,8 +1328,9 @@ export function createBot(env: Env): Bot {
                 s.device_verify_enabled ? 'danger' : 'success',
                 EMOJI_IDS.alertDouble,
               ),
-              inlineCbBtn('Reset User Device', 'adm_dev_reset', 'primary', EMOJI_IDS.verifiedBadge),
+              inlineCbBtn('Reset Single User', 'adm_dev_reset', 'primary', EMOJI_IDS.referLinkBadge),
             ],
+            [inlineCbBtn('Re-Verify All Devices', 'adm_dev_reset_all_ask', 'danger', EMOJI_IDS.warningTriangle)],
             [inlineCbBtn('Back', 'adm_home', 'primary', EMOJI_IDS.arrow)],
           ],
         },
@@ -1180,13 +1350,46 @@ export function createBot(env: Env): Bot {
     if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
     await setChatState(env.DB, ctx.from.id, { action: 'adm_unbind_device' });
     await ctx.answerCallbackQuery();
-    await ctx.reply(tgQuoteLog('RESET DEVICE', ['Send the Telegram User ID to unbind their device.'], EMOJI_IDS.alertDouble), {
+    await ctx.reply(tgQuoteLog('RESET SINGLE DEVICE', ['Send the numeric Telegram User ID to force re-verification.'], EMOJI_IDS.alertDouble), {
       parse_mode: 'HTML',
       reply_markup: cancelInlineMarkup('adm_devices'),
     });
   });
 
-  // 10. Payout, Bonus, Referral & Signup Rules + Live Funds
+  bot.callbackQuery('adm_dev_reset_all_ask', async (ctx) => {
+    if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
+    const s = await getSettings(env.DB);
+    await ctx.answerCallbackQuery();
+    await ctx.editMessageText(
+      tgQuoteLog(
+        'CONFIRM GLOBAL RE-VERIFY',
+        [
+          `Current Epoch: <b>v${s.device_epoch}</b> -> Next Epoch: <b>v${s.device_epoch + 1}</b>`,
+          'All existing device bindings will be cleared.',
+          'Every user will be required to pass the one-time Mini App Device Verification gate again.',
+        ],
+        EMOJI_IDS.warningTriangle,
+      ),
+      {
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [
+            [inlineCbBtn('YES, RE-VERIFY ALL', 'adm_dev_reset_all_go', 'danger', EMOJI_IDS.warningTriangle)],
+            [inlineCbBtn('Cancel', 'adm_devices', 'success', EMOJI_IDS.errorCross)],
+          ],
+        },
+      },
+    );
+  });
+
+  bot.callbackQuery('adm_dev_reset_all_go', async (ctx) => {
+    if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
+    const res = await resetAllDeviceVerifications(env, ctx.from.id);
+    await ctx.answerCallbackQuery({ text: `Global epoch updated to v${res.newEpoch}`, show_alert: true });
+    await renderAdminHome(ctx, true);
+  });
+
+  // 10. Rules & Live Funds
   bot.callbackQuery('adm_rules', async (ctx) => {
     if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
     const s = await getSettings(env.DB);
@@ -1262,7 +1465,7 @@ export function createBot(env: Env): Bot {
   bot.callbackQuery('adm_selftest', async (ctx) => {
     if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
     await ctx.answerCallbackQuery({ text: 'Running checks...' });
-    await syncMiniAppMenuButton(env);
+    await removePersistentMenuButton(env);
     const res = await runDeepSelfTest(env);
     const lines = res.checks.map((c) => `${c.ok ? '[PASS]' : '[WARN]'} <b>${escapeHtml(c.name)}</b> — ${escapeHtml(c.detail)}`);
     await ctx.reply(
@@ -1280,8 +1483,7 @@ export function createBot(env: Env): Bot {
         'HARD RESET CONFIRMATION',
         [
           'This cleanly wipes ALL users, balances, referrals, withdrawals, gift codes, RC stock, force channels, device bindings, and logs.',
-          'All 12 database tables remain intact.',
-          'Live Funds Pool resets to INR 0.',
+          'Live Funds Pool resets to INR 0 and Device Epoch resets to v1.',
         ],
         EMOJI_IDS.warningTriangle,
       ),
@@ -1300,7 +1502,7 @@ export function createBot(env: Env): Bot {
   bot.callbackQuery('adm_reset_confirm', async (ctx) => {
     if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
     await performHardReset(env, ctx.from.id);
-    await ctx.answerCallbackQuery({ text: 'Clean wipe complete! All balances & channels reset.', show_alert: true });
+    await ctx.answerCallbackQuery({ text: 'Clean wipe complete!', show_alert: true });
     await renderAdminHome(ctx, true);
   });
 
@@ -1322,6 +1524,7 @@ export function createBot(env: Env): Bot {
     if (state.action === 'user_giftcode') {
       if (!text) return;
       await clearChatState(env.DB, tgId);
+      if (!(await requireFullGate(ctx, tgId))) return;
       const res = await redeemGiftcode(env, tgId, text);
       if (!res.ok) {
         await ctx.reply(`${tgEmoji(EMOJI_IDS.errorCross)} ${escapeHtml(res.error || 'Invalid gift code')}`, {
@@ -1340,13 +1543,12 @@ export function createBot(env: Env): Bot {
       return;
     }
 
-    // All remaining states strictly require Admin privileges
     if (!(await isAdminUser(env, tgId))) {
       await clearChatState(env.DB, tgId);
       return;
     }
 
-    // Universal Force Channel wizard supports forwarded messages from private/approval channels!
+    // Universal Force Channel wizard (supports forwarded messages from private/approval channels)
     if (state.action === 'adm_add_channel') {
       const stage: ForceChannelStage = state.data?.stage === 'app_open' ? 'app_open' : 'bot_start';
       const inviteOverride = typeof state.data?.inviteLink === 'string' ? state.data.inviteLink : undefined;
@@ -1361,10 +1563,7 @@ export function createBot(env: Env): Bot {
           ? forwardOrigin.chat
           : (msg as unknown as { forward_from_chat?: { id?: number; title?: string } }).forward_from_chat;
 
-      if (forwardChat?.id) {
-        candidateInput = String(forwardChat.id);
-      }
-
+      if (forwardChat?.id) candidateInput = String(forwardChat.id);
       if (!candidateInput) {
         await ctx.reply('Send a channel ID, @username, t.me link, or forward a message from the channel.');
         return;
@@ -1376,10 +1575,7 @@ export function createBot(env: Env): Bot {
       });
 
       if (res.needsChatId && res.inviteLink) {
-        await setChatState(env.DB, tgId, {
-          action: 'adm_add_channel',
-          data: { stage, inviteLink: res.inviteLink },
-        });
+        await setChatState(env.DB, tgId, { action: 'adm_add_channel', data: { stage, inviteLink: res.inviteLink } });
         await ctx.reply(
           tgQuoteLog('ONE MORE STEP', [escapeHtml(res.error || 'Now send -100... chat ID or forward a channel message.')], EMOJI_IDS.telegram),
           { parse_mode: 'HTML', reply_markup: cancelInlineMarkup('adm_channels') },
@@ -1403,7 +1599,6 @@ export function createBot(env: Env): Bot {
             `Title: <b>${escapeHtml(res.channel.title)}</b>`,
             `Chat ID: <code>${escapeHtml(res.channel.chat_id)}</code>`,
             `Stage: <b>${res.channel.stage}</b>`,
-            `Bot Admin Verified: <b>YES</b>`,
           ],
           EMOJI_IDS.verifiedGreen,
         ),
@@ -1442,11 +1637,7 @@ export function createBot(env: Env): Bot {
       }
       await setChatState(env.DB, tgId, { action: 'adm_add_rc', data: { denomination: denom } });
       await ctx.reply(
-        tgQuoteLog(
-          `ADD INR ${denom} RC STOCK`,
-          ['Paste Play Store redeem codes separated by new lines.'],
-          EMOJI_IDS.playStorePrimary,
-        ),
+        tgQuoteLog(`ADD INR ${denom} RC STOCK`, ['Paste Play Store redeem codes separated by new lines.'], EMOJI_IDS.playStorePrimary),
         { parse_mode: 'HTML', reply_markup: cancelInlineMarkup('adm_stock') },
       );
     } else if (state.action === 'adm_add_rc') {
@@ -1464,11 +1655,7 @@ export function createBot(env: Env): Bot {
       await ctx.reply(
         tgQuoteLog(
           'RC STOCK UPDATED',
-          [
-            `Denomination: <b>INR ${denom}</b>`,
-            `Added: <b>${inserted}</b> unused code(s)`,
-            `Duplicates Skipped: <b>${lines.length - inserted}</b>`,
-          ],
+          [`Denomination: <b>INR ${denom}</b>`, `Added: <b>${inserted}</b> unused code(s)`, `Duplicates Skipped: <b>${lines.length - inserted}</b>`],
           EMOJI_IDS.verifiedGreen,
         ),
         { parse_mode: 'HTML', reply_markup: backInlineMarkup('adm_stock') },
@@ -1531,13 +1718,12 @@ export function createBot(env: Env): Bot {
       await ctx.reply(`Logs Group updated to <code>${escapeHtml(text)}</code>.`, { parse_mode: 'HTML' });
     } else if (state.action === 'adm_unbind_device') {
       const targetId = Number(text);
-      if (!Number.isSafeInteger(targetId)) return;
-      await env.DB.batch([
-        env.DB.prepare('DELETE FROM device_bindings WHERE primary_tg_id = ?').bind(targetId),
-        env.DB.prepare('UPDATE users SET device_hash = NULL, device_verified = 0, device_verified_at = NULL WHERE tg_id = ?').bind(targetId),
-      ]);
-      await logAudit(env.DB, 'device_unbound', targetId, { by_admin: tgId });
-      await ctx.reply(`Device unbound for <code>${targetId}</code>.`, { parse_mode: 'HTML' });
+      if (!Number.isSafeInteger(targetId) || targetId <= 0) {
+        await ctx.reply('Send a valid numeric Telegram User ID.');
+        return;
+      }
+      await resetSingleUserDevice(env, targetId, tgId);
+      await ctx.reply(`Device reset for <code>${targetId}</code>. They must re-verify on next /start.`, { parse_mode: 'HTML' });
     } else if (state.action === 'adm_edit_rule' && typeof state.data?.key === 'string') {
       const num = Number(text);
       if (!Number.isFinite(num) || num < 0) {

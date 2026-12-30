@@ -1,4 +1,4 @@
-import { maskRcCode, signTestInitData, verifyTelegramInitData } from './crypto';
+import { maskDeviceHash, maskRcCode, signTestInitData, verifyTelegramInitData } from './crypto';
 import {
   EMOJI_IDS,
   escapeHtml,
@@ -51,6 +51,7 @@ const DEFAULT_SETTINGS: Record<string, string> = {
   leave_penalty: '1',
   leave_window_hours: '30',
   device_verify_enabled: '1',
+  device_epoch: '1',
   logs_channel_id: '',
   total_funds: '0',
   extra_admin_ids: '',
@@ -91,7 +92,14 @@ export async function ensureRuntimeSanity(db: D1Database): Promise<{ ok: boolean
 
 export async function getSettings(db: D1Database): Promise<SettingsMap> {
   const { results } = await db
-    .prepare("SELECT key, value FROM settings WHERE key NOT LIKE 'chat_state:%' AND key NOT LIKE 'bonus_last:%'")
+    .prepare(
+      `SELECT key, value FROM settings
+       WHERE key NOT LIKE 'chat_state:%'
+         AND key NOT LIKE 'bonus_last:%'
+         AND key NOT LIKE 'device_epoch:%'
+         AND key NOT LIKE 'verify_msg_id:%'
+         AND key != 'device_salt'`,
+    )
     .all<{ key: string; value: string }>();
   const map: Record<string, string> = { ...DEFAULT_SETTINGS };
   for (const row of results || []) {
@@ -114,11 +122,28 @@ export async function getSettings(db: D1Database): Promise<SettingsMap> {
     leave_penalty: Math.max(0, Number(map.leave_penalty) || 0),
     leave_window_hours: Math.max(1, Number(map.leave_window_hours) || 30),
     device_verify_enabled: map.device_verify_enabled !== '0',
+    device_epoch: Math.max(1, Math.floor(Number(map.device_epoch) || 1)),
     logs_channel_id: map.logs_channel_id || '',
     total_funds: Math.max(0, Number(map.total_funds) || 0),
     extra_admin_ids: map.extra_admin_ids || '',
     maintenance_mode: map.maintenance_mode === '1',
   };
+}
+
+export async function getOrCreateDeviceSalt(db: D1Database): Promise<string> {
+  const existing = await getRawSetting(db, 'device_salt');
+  if (existing && existing.length >= 16) return existing;
+  const fresh = crypto.randomUUID().replace(/-/g, '') + crypto.randomUUID().replace(/-/g, '');
+  await setSetting(db, 'device_salt', fresh);
+  return fresh;
+}
+
+export async function isUserDeviceVerified(db: D1Database, user: UserRow, settings?: SettingsMap): Promise<boolean> {
+  const s = settings || (await getSettings(db));
+  if (!s.device_verify_enabled) return true;
+  if (!user.device_verified) return false;
+  const userEpoch = Number((await getRawSetting(db, `device_epoch:${user.tg_id}`)) || '0');
+  return userEpoch >= s.device_epoch;
 }
 
 export async function setSetting(db: D1Database, key: string, value: string): Promise<void> {
@@ -298,6 +323,21 @@ export async function upsertUserProfile(
     .run();
 
   return { user: (await getUser(db, input.tg_id))!, isNew: true };
+}
+
+export async function logNewUserJoined(env: Env, user: UserRow): Promise<void> {
+  await sendLogChannelEvent(
+    env,
+    tgQuoteLog(
+      'NEW USER JOINED',
+      [
+        `User: <code>${user.tg_id}</code> (${escapeHtml(user.first_name || 'Member')})`,
+        ...(user.username ? [`Handle: @${escapeHtml(user.username)}`] : []),
+        `Referred By: <code>${user.referrer_id ?? 'Direct'}</code>`,
+      ],
+      EMOJI_IDS.newBadge,
+    ),
+  );
 }
 
 export async function creditWithPenaltySettlement(
@@ -725,17 +765,52 @@ export async function verifyAndBindDevice(
   tgId: number,
   deviceHash: string,
   userAgentHash: string,
-): Promise<{ ok: boolean; status: 'verified' | 'flagged' | 'bypassed'; error?: string }> {
+  risk?: { flaggedReason?: string },
+): Promise<{ ok: boolean; status: 'verified' | 'flagged' | 'bypassed'; error?: string; maskedId?: string; epoch?: number }> {
   await enableForeignKeys(env.DB);
   const settings = await getSettings(env.DB);
   const now = Date.now();
+  const maskedId = maskDeviceHash(deviceHash);
 
   if (!settings.device_verify_enabled) {
-    await env.DB
-      .prepare('UPDATE users SET device_verified = 1, device_verified_at = ?, updated_at = ? WHERE tg_id = ?')
-      .bind(now, now, tgId)
-      .run();
-    return { ok: true, status: 'bypassed' };
+    await env.DB.batch([
+      env.DB
+        .prepare('UPDATE users SET device_verified = 1, device_verified_at = ?, updated_at = ? WHERE tg_id = ?')
+        .bind(now, now, tgId),
+      env.DB
+        .prepare(
+          `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        )
+        .bind(`device_epoch:${tgId}`, String(settings.device_epoch), now),
+    ]);
+    return { ok: true, status: 'bypassed', maskedId, epoch: settings.device_epoch };
+  }
+
+  // Flag suspicious emulator / clone / VPN heuristics cleanly with masked device ID
+  if (risk?.flaggedReason) {
+    await logAudit(env.DB, 'device_flagged_heuristic', tgId, {
+      masked_device: maskedId,
+      reason: risk.flaggedReason,
+    });
+    await sendLogChannelEvent(
+      env,
+      tgQuoteLog(
+        'CLONE / EMULATOR / VPN FLAG',
+        [
+          `User: <code>${tgId}</code>`,
+          `Device ID: <code>${escapeHtml(maskedId)}</code>`,
+          `Reason: <b>${escapeHtml(risk.flaggedReason)}</b>`,
+        ],
+        EMOJI_IDS.alertDouble,
+      ),
+    );
+    return {
+      ok: false,
+      status: 'flagged',
+      maskedId,
+      error: `Security check blocked this device: ${risk.flaggedReason}. Disable VPN/emulator and retry.`,
+    };
   }
 
   const existing = await env.DB
@@ -749,17 +824,18 @@ export async function verifyAndBindDevice(
       .bind(now, deviceHash)
       .run();
     await logAudit(env.DB, 'device_flagged_duplicate', tgId, {
-      device_hash_prefix: deviceHash.slice(0, 12),
+      masked_device: maskedId,
       primary_tg_id: existing.primary_tg_id,
     });
     await sendLogChannelEvent(
       env,
       tgQuoteLog(
-        'DEVICE SHIELD FLAG',
+        'DUPLICATE DEVICE FLAG',
         [
-          `Duplicate Account: <code>${tgId}</code>`,
+          `Blocked User: <code>${tgId}</code>`,
           `Primary Bound User: <code>${existing.primary_tg_id}</code>`,
-          `Device Hash: <code>${deviceHash.slice(0, 10)}</code>`,
+          `Device ID: <code>${escapeHtml(maskedId)}</code>`,
+          `Reason: <b>Duplicate device / clone detected</b>`,
         ],
         EMOJI_IDS.alertDouble,
       ),
@@ -767,6 +843,7 @@ export async function verifyAndBindDevice(
     return {
       ok: false,
       status: 'flagged',
+      maskedId,
       error: 'This device is already linked to another account. One account per device is allowed.',
     };
   }
@@ -782,25 +859,99 @@ export async function verifyAndBindDevice(
     env.DB
       .prepare('UPDATE users SET device_hash = ?, device_verified = 1, device_verified_at = ?, updated_at = ? WHERE tg_id = ?')
       .bind(deviceHash, now, now, tgId),
+    env.DB
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .bind(`device_epoch:${tgId}`, String(settings.device_epoch), now),
   ]);
 
-  if (!existing) {
-    await logAudit(env.DB, 'device_verified', tgId, { device_hash_prefix: deviceHash.slice(0, 12) });
-    await sendLogChannelEvent(
-      env,
-      tgQuoteLog(
-        'DEVICE VERIFIED',
-        [
-          `User: <code>${tgId}</code>`,
-          `Fingerprint: <code>${deviceHash.slice(0, 10)}</code>`,
-          `Shield Status: <b>Passed</b>`,
-        ],
-        EMOJI_IDS.verifiedGreen,
-      ),
-    );
-  }
+  await logAudit(env.DB, 'device_verified', tgId, {
+    masked_device: maskedId,
+    epoch: settings.device_epoch,
+  });
+  await sendLogChannelEvent(
+    env,
+    tgQuoteLog(
+      'DEVICE VERIFIED',
+      [
+        `User: <code>${tgId}</code>`,
+        `Device ID: <code>${escapeHtml(maskedId)}</code>`,
+        `Version Epoch: <b>v${settings.device_epoch}</b>`,
+        `Shield Status: <b>Passed</b>`,
+      ],
+      EMOJI_IDS.verifiedGreen,
+    ),
+  );
 
-  return { ok: true, status: 'verified' };
+  return { ok: true, status: 'verified', maskedId, epoch: settings.device_epoch };
+}
+
+export async function resetSingleUserDevice(
+  env: Env,
+  targetId: number,
+  adminTgId: number,
+): Promise<void> {
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM device_bindings WHERE primary_tg_id = ?').bind(targetId),
+    env.DB
+      .prepare('UPDATE users SET device_hash = NULL, device_verified = 0, device_verified_at = NULL, updated_at = ? WHERE tg_id = ?')
+      .bind(Date.now(), targetId),
+    env.DB.prepare('DELETE FROM settings WHERE key = ?').bind(`device_epoch:${targetId}`),
+    env.DB.prepare('DELETE FROM settings WHERE key = ?').bind(`verify_msg_id:${targetId}`),
+  ]);
+  await logAudit(env.DB, 'device_unbound', targetId, { by_admin: adminTgId });
+  await sendLogChannelEvent(
+    env,
+    tgQuoteLog(
+      'USER DEVICE RESET',
+      [
+        `Target User: <code>${targetId}</code>`,
+        `Reset By Admin: <code>${adminTgId}</code>`,
+        `Action: User must re-verify on next /start.`,
+      ],
+      EMOJI_IDS.warningTriangle,
+    ),
+  );
+}
+
+/**
+ * Increments global device_epoch and clears device_verified across ALL users,
+ * forcing everyone back through the one-time Mini App Device Verification gate.
+ */
+export async function resetAllDeviceVerifications(
+  env: Env,
+  adminTgId: number,
+): Promise<{ newEpoch: number }> {
+  const settings = await getSettings(env.DB);
+  const newEpoch = settings.device_epoch + 1;
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM device_bindings'),
+    env.DB.prepare('UPDATE users SET device_hash = NULL, device_verified = 0, device_verified_at = NULL, updated_at = ?').bind(now),
+    env.DB.prepare("DELETE FROM settings WHERE key LIKE 'device_epoch:%' OR key LIKE 'verify_msg_id:%'"),
+    env.DB
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES ('device_epoch', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .bind(String(newEpoch), now),
+  ]);
+  await logAudit(env.DB, 'device_global_reset', adminTgId, { new_epoch: newEpoch });
+  await sendLogChannelEvent(
+    env,
+    tgQuoteLog(
+      'GLOBAL RE-VERIFY TRIGGERED',
+      [
+        `New Device Epoch: <b>v${newEpoch}</b>`,
+        `Triggered By Admin: <code>${adminTgId}</code>`,
+        `All users must re-verify their device before accessing the bot.`,
+      ],
+      EMOJI_IDS.alertDouble,
+    ),
+  );
+  return { newEpoch };
 }
 
 export async function checkBotAdminInChannel(
@@ -1196,15 +1347,29 @@ export async function performHardReset(env: Env, adminTgId: number): Promise<voi
     env.DB.prepare('DELETE FROM broadcast_jobs'),
     env.DB.prepare('DELETE FROM audit_logs'),
     env.DB.prepare('DELETE FROM users'),
-    env.DB.prepare("DELETE FROM settings WHERE key LIKE 'chat_state:%' OR key LIKE 'bonus_last:%'"),
+    env.DB.prepare("DELETE FROM settings WHERE key LIKE 'chat_state:%' OR key LIKE 'bonus_last:%' OR key LIKE 'device_epoch:%' OR key LIKE 'verify_msg_id:%'"),
     env.DB
       .prepare(
         `INSERT INTO settings (key, value, updated_at) VALUES ('total_funds', '0', ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
       )
       .bind(now),
+    env.DB
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES ('device_epoch', '1', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .bind(now),
   ]);
   await logAudit(env.DB, 'hard_reset_executed', adminTgId, { reset_at: now });
+  await sendLogChannelEvent(
+    env,
+    tgQuoteLog(
+      'HARD RESET EXECUTED',
+      [`Triggered By Admin: <code>${adminTgId}</code>`, `All demo users, balances, channels, stock &amp; device bindings wiped.`],
+      EMOJI_IDS.warningTriangle,
+    ),
+  );
 }
 
 export async function processBroadcastQueueTick(env: Env): Promise<{ processed: number; jobId?: number }> {

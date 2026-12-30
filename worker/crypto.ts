@@ -135,6 +135,15 @@ export function maskRcCode(code: string): string {
 }
 
 /**
+ * Masks device hash / fingerprint ID as "***" + last 6 characters (e.g. ***9f3a1c).
+ */
+export function maskDeviceHash(hash: string): string {
+  const cleaned = hash.trim();
+  if (cleaned.length <= 6) return `***${cleaned}`;
+  return `***${cleaned.slice(-6)}`;
+}
+
+/**
  * Generates a synthetic valid initData string for the internal self-test check.
  */
 export async function signTestInitData(user: TelegramInitUser, botToken: string): Promise<string> {

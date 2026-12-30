@@ -1,548 +1,525 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Gift,
-  Home,
-  Sparkles,
-  Ticket,
-  User,
-  Users,
-  Wallet,
+  ArrowUpRight,
+  CheckCircle2,
+  Cpu,
+  Fingerprint,
+  Loader2,
+  RefreshCw,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Smartphone,
+  Wifi,
+  XCircle,
 } from 'lucide-react';
-import { BonusTab } from './components/BonusTab';
-import { GiftcodeTab } from './components/GiftcodeTab';
-import { ProfileTab } from './components/ProfileTab';
-import { ReferTab } from './components/ReferTab';
-import { StrictGate } from './components/StrictGate';
-import { SurveyAndCountdown } from './components/SurveyAndCountdown';
-import { WithdrawTab } from './components/WithdrawTab';
 import {
   apiRequest,
-  buildDeviceFingerprint,
+  BOT_HANDLE,
+  BOT_LINK,
+  closeTelegramWebApp,
+  collectDeviceSignals,
+  computeDisplayHashPreview,
   getTelegramInitData,
   initTelegramWebApp,
-  setSessionToken,
 } from './lib/api';
-import type {
-  AppConfig,
-  AppTab,
-  BonusStatus,
-  GateState,
-  LeaderboardEntry,
-  ReferralMember,
-  SurveyData,
-  UserProfile,
-  WithdrawalRecord,
-} from './types';
+import type { DeviceGateStatus, DeviceVerifyResponse } from './types';
 
-const DEFAULT_CONFIG: AppConfig = {
-  signup_bonus: 3,
-  refer_bonus: 4,
-  bonus_amount: 1,
-  bonus_cooldown_hours: 24,
-  min_withdraw: 10,
-  withdraw_amount: 10,
-  net_rc_value: 10,
-  leave_penalty: 1,
-  leave_window_hours: 30,
-  device_verify_enabled: true,
-  total_funds: 0,
-  maintenance_mode: false,
-  bot_handle: '@cashrc2027app',
-};
+type GateView =
+  | 'initializing'
+  | 'preview_ready'
+  | 'channels_missing'
+  | 'already_verified'
+  | 'verifying'
+  | 'verified'
+  | 'blocked';
 
-const NAV_ITEMS: Array<{ id: AppTab; label: string; icon: React.ElementType }> = [
-  { id: 'home', label: 'Home', icon: Home },
-  { id: 'bonus', label: 'Bonus', icon: Gift },
-  { id: 'refer', label: 'Refer', icon: Users },
-  { id: 'withdraw', label: 'Withdraw', icon: Wallet },
-  { id: 'giftcode', label: 'Code', icon: Ticket },
-  { id: 'profile', label: 'Profile', icon: User },
+type StepStatus = 'pending' | 'running' | 'done' | 'failed';
+
+interface CheckStep {
+  id: string;
+  label: string;
+  status: StepStatus;
+}
+
+const INITIAL_STEPS: CheckStep[] = [
+  { id: 'hash', label: 'Checking hash...', status: 'pending' },
+  { id: 'vpn', label: 'Checking VPN / proxy signals...', status: 'pending' },
+  { id: 'emulator', label: 'Checking emulator / clone heuristics...', status: 'pending' },
+  { id: 'hardware', label: 'Inspecting hardware signals...', status: 'pending' },
 ];
 
+function wait(ms: number) {
+  return new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+}
+
+function StepIcon({ id }: { id: string }) {
+  switch (id) {
+    case 'hash':
+      return <Fingerprint className="h-4 w-4 text-slate-500" />;
+    case 'vpn':
+      return <Wifi className="h-4 w-4 text-slate-500" />;
+    case 'emulator':
+      return <Smartphone className="h-4 w-4 text-slate-500" />;
+    default:
+      return <Cpu className="h-4 w-4 text-slate-500" />;
+  }
+}
+
 export function App() {
-  const [initLoading, setInitLoading] = useState(true);
-  const [actionLoading, setActionLoading] = useState(false);
-  const [isPreviewMode, setIsPreviewMode] = useState(false);
-  const [previewTgId] = useState(8838351233);
-  const [activeTab, setActiveTab] = useState<AppTab>('home');
+  const [view, setView] = useState<GateView>('initializing');
+  const [steps, setSteps] = useState<CheckStep[]>(INITIAL_STEPS);
+  const [progress, setProgress] = useState(8);
+  const [maskedHash, setMaskedHash] = useState('***------');
+  const [epoch, setEpoch] = useState<number>(1);
+  const [firstName, setFirstName] = useState<string>('');
+  const [errorMessage, setErrorMessage] = useState<string>('');
+  const [blockedTitle, setBlockedTitle] = useState<string>('Verification Blocked');
+  const [previewMode, setPreviewMode] = useState(false);
+  const [closingHint, setClosingHint] = useState(false);
 
-  const [user, setUser] = useState<UserProfile | null>(null);
-  const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
-  const [bonus, setBonus] = useState<BonusStatus | null>(null);
-  const [gate, setGate] = useState<GateState>({
-    channels_passed: true,
-    missing_channels: [],
-    device_verify_enabled: true,
-    device_verified: false,
-  });
-  const [survey, setSurvey] = useState<SurveyData | null>(null);
-  const [withdrawals, setWithdrawals] = useState<WithdrawalRecord[]>([]);
-  const [referLink, setReferLink] = useState('');
-  const [referrals, setReferrals] = useState<ReferralMember[]>([]);
-  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
-  const [toast, setToast] = useState<{ msg: string; tone: 'success' | 'error' } | null>(null);
+  const startedRef = useRef(false);
+  const runningVerifyRef = useRef(false);
+  const closeTimerRef = useRef<number | null>(null);
 
-  const showToast = useCallback((msg: string, tone: 'success' | 'error' = 'success') => {
-    setToast({ msg, tone });
-    window.setTimeout(() => setToast(null), 3200);
+  const scheduleAutoClose = useCallback(() => {
+    if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = window.setTimeout(() => {
+      const closed = closeTelegramWebApp();
+      if (!closed) setClosingHint(true);
+    }, 1800);
   }, []);
 
-  const loadWorkspace = useCallback(async () => {
-    const me = await apiRequest<{
-      ok: boolean;
-      user: UserProfile;
-      config: AppConfig;
-      bonus: BonusStatus;
-      gate: GateState;
-      survey: SurveyData | null;
-      withdrawals: WithdrawalRecord[];
-    }>('/api/me');
-
-    setUser(me.user);
-    setConfig(me.config);
-    setBonus(me.bonus || null);
-    setGate((prev) => ({ ...prev, ...me.gate }));
-    setSurvey(me.survey || null);
-    setWithdrawals(me.withdrawals || []);
-    if (me.user.refer_link) setReferLink(me.user.refer_link);
-
-    const [refRes, lbRes] = await Promise.all([
-      apiRequest<{ ok: boolean; refer_link: string; referrals: ReferralMember[] }>('/api/refer').catch(() => null),
-      apiRequest<{ ok: boolean; leaderboard: LeaderboardEntry[] }>('/api/leaderboard').catch(() => null),
-    ]);
-    if (refRes?.ok) {
-      setReferLink(refRes.refer_link);
-      setReferrals(refRes.referrals || []);
-    }
-    if (lbRes?.ok) {
-      setLeaderboard(lbRes.leaderboard || []);
-    }
+  const updateStep = useCallback((id: string, status: StepStatus) => {
+    setSteps((prev) => prev.map((s) => (s.id === id ? { ...s, status } : s)));
   }, []);
 
-  const authenticate = useCallback(
-    async (opts?: { withFingerprint?: boolean; overridePreviewId?: number }) => {
-      const initData = getTelegramInitData();
-      const preview = !initData;
-      setIsPreviewMode(preview);
+  const runVerification = useCallback(async () => {
+    if (runningVerifyRef.current) return;
+    runningVerifyRef.current = true;
+    setView('verifying');
+    setErrorMessage('');
+    setSteps(INITIAL_STEPS.map((s) => ({ ...s, status: 'pending' })));
+    setProgress(12);
 
-      const targetPreviewId = opts?.overridePreviewId ?? previewTgId;
-      const payload: Record<string, unknown> = preview
-        ? { previewTgId: targetPreviewId }
-        : { initData };
+    const signals = collectDeviceSignals();
+    const preview = await computeDisplayHashPreview(signals.fingerprint);
+    setMaskedHash(preview);
 
-      if (opts?.withFingerprint) {
-        payload.deviceFingerprint = buildDeviceFingerprint();
-      }
+    // Kick off backend verification while the 4 animated checks step through smoothly
+    const verifyPromise = apiRequest<DeviceVerifyResponse>('/api/device/verify', {
+      method: 'POST',
+      body: JSON.stringify({
+        initData: getTelegramInitData(),
+        ...signals,
+      }),
+    }).catch(() => ({
+      ok: false,
+      status: 0,
+      data: { ok: false, error: 'Network error while verifying device. Please retry.' } as DeviceVerifyResponse,
+    }));
 
-      const authRes = await apiRequest<{
-        ok: boolean;
-        session_token?: string;
-        user: UserProfile;
-        gate: GateState;
-      }>('/api/auth/verify', {
+    updateStep('hash', 'running');
+    await wait(380);
+    updateStep('hash', 'done');
+    setProgress(34);
+
+    updateStep('vpn', 'running');
+    await wait(420);
+    updateStep('vpn', 'done');
+    setProgress(58);
+
+    updateStep('emulator', 'running');
+    await wait(440);
+    updateStep('emulator', signals.emulatorHint || signals.webdriver ? 'failed' : 'done');
+    setProgress(80);
+
+    updateStep('hardware', 'running');
+    const result = await verifyPromise;
+    await wait(320);
+
+    if (result.data.masked_device) {
+      setMaskedHash(result.data.masked_device);
+    }
+
+    if (result.ok && result.data.ok) {
+      setSteps((prev) => prev.map((s) => ({ ...s, status: 'done' })));
+      setProgress(100);
+      if (typeof result.data.device_epoch === 'number') setEpoch(result.data.device_epoch);
+      if (result.data.preview_mode) setPreviewMode(true);
+      setView('verified');
+      runningVerifyRef.current = false;
+      scheduleAutoClose();
+      return;
+    }
+
+    // Handle blocked / flagged / missing channel states cleanly
+    setProgress(100);
+    const status = result.data.status;
+    if (status === 'channels_missing') {
+      setView('channels_missing');
+      setErrorMessage(
+        result.data.error || `Please return to ${BOT_HANDLE} and join all required channels first.`,
+      );
+      runningVerifyRef.current = false;
+      return;
+    }
+
+    updateStep('hardware', 'failed');
+    setBlockedTitle(
+      status === 'duplicate'
+        ? 'Duplicate Device Detected'
+        : status === 'flagged'
+          ? 'Device Integrity Flagged'
+          : 'Verification Failed',
+    );
+    setErrorMessage(
+      result.data.error || 'This device could not pass security verification.',
+    );
+    setView('blocked');
+    runningVerifyRef.current = false;
+  }, [scheduleAutoClose, updateStep]);
+
+  const checkGateStatus = useCallback(async () => {
+    setView('initializing');
+    setErrorMessage('');
+    setClosingHint(false);
+
+    try {
+      const res = await apiRequest<DeviceGateStatus>('/api/device/status', {
         method: 'POST',
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ initData: getTelegramInitData() }),
       });
 
-      if (authRes.session_token) {
-        setSessionToken(authRes.session_token);
+      if (!res.ok || !res.data.ok) {
+        setBlockedTitle('Open Inside Telegram');
+        setErrorMessage(
+          res.data.error || `Launch this one-time verification gate from ${BOT_HANDLE} in Telegram.`,
+        );
+        setView('blocked');
+        return;
       }
 
-      setUser(authRes.user);
-      setGate(authRes.gate);
-      if (authRes.user.refer_link) setReferLink(authRes.user.refer_link);
+      setEpoch(res.data.device_epoch || 1);
+      setFirstName(res.data.first_name || '');
+      setPreviewMode(Boolean(res.data.preview_mode));
 
-      await loadWorkspace();
-    },
-    [loadWorkspace, previewTgId],
-  );
+      if (!res.data.channels_passed) {
+        setView('channels_missing');
+        return;
+      }
+
+      if (res.data.already_verified) {
+        setProgress(100);
+        setView('already_verified');
+        scheduleAutoClose();
+        return;
+      }
+
+      if (res.data.preview_mode) {
+        setView('preview_ready');
+        return;
+      }
+
+      void runVerification();
+    } catch {
+      setBlockedTitle('Connection Unavailable');
+      setErrorMessage('Could not reach the verification service. Please try again in a moment.');
+      setView('blocked');
+    }
+  }, [runVerification, scheduleAutoClose]);
 
   useEffect(() => {
+    if (startedRef.current) return;
+    startedRef.current = true;
     initTelegramWebApp();
-    (async () => {
-      try {
-        await authenticate({ withFingerprint: false });
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Unable to connect', 'error');
-      } finally {
-        setInitLoading(false);
-      }
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Instant Bot <-> Mini App sync whenever the user returns to the Mini App or focuses the tab
-  useEffect(() => {
-    const syncNow = () => {
-      if (document.visibilityState === 'visible' && !initLoading) {
-        loadWorkspace().catch(() => undefined);
-      }
-    };
-    window.addEventListener('focus', syncNow);
-    document.addEventListener('visibilitychange', syncNow);
+    void checkGateStatus();
     return () => {
-      window.removeEventListener('focus', syncNow);
-      document.removeEventListener('visibilitychange', syncNow);
+      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
     };
-  }, [initLoading, loadWorkspace]);
+  }, [checkGateStatus]);
 
-  const handleSelectTab = useCallback(
-    (tab: AppTab) => {
-      setActiveTab(tab);
-      if (!initLoading) {
-        loadWorkspace().catch(() => undefined);
-      }
-    },
-    [initLoading, loadWorkspace],
-  );
-
-  const handleJoinPreviewChannel = async (chatId: string) => {
-    setActionLoading(true);
-    try {
-      const res = await apiRequest<{ ok: boolean; passed: boolean; missing_channels: GateState['missing_channels'] }>(
-        '/api/channels/verify',
-        { method: 'POST', body: JSON.stringify({ joinChatId: chatId }) },
-      );
-      setGate((prev) => ({
-        ...prev,
-        channels_passed: res.passed,
-        missing_channels: res.missing_channels || [],
-      }));
-      showToast('Channel membership recorded');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Channel update failed', 'error');
-    } finally {
-      setActionLoading(false);
+  const handleReturnToBot = () => {
+    const closed = closeTelegramWebApp();
+    if (!closed) {
+      window.location.href = BOT_LINK;
     }
   };
 
-  const handleConfirmAllPreview = async () => {
-    setActionLoading(true);
-    try {
-      const res = await apiRequest<{ ok: boolean; passed: boolean; missing_channels: GateState['missing_channels'] }>(
-        '/api/channels/verify',
-        { method: 'POST', body: JSON.stringify({ confirmAll: true }) },
-      );
-      setGate((prev) => ({
-        ...prev,
-        channels_passed: res.passed,
-        missing_channels: res.missing_channels || [],
-      }));
-      showToast('All required channels verified');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Verification failed', 'error');
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleVerifyChannels = async () => {
-    setActionLoading(true);
-    try {
-      const res = await apiRequest<{ ok: boolean; passed: boolean; missing_channels: GateState['missing_channels'] }>(
-        '/api/channels/verify',
-        { method: 'POST', body: JSON.stringify({}) },
-      );
-      setGate((prev) => ({
-        ...prev,
-        channels_passed: res.passed,
-        missing_channels: res.missing_channels || [],
-      }));
-      if (res.passed) {
-        showToast('Channels verified!');
-        await loadWorkspace();
-      } else {
-        showToast(`Join remaining ${res.missing_channels.length} channel(s) first`, 'error');
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Check failed', 'error');
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleVerifyDevice = async () => {
-    setActionLoading(true);
-    try {
-      await authenticate({ withFingerprint: true });
-      showToast('Device Shield verified!');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Device verification failed', 'error');
-      throw err;
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleClaimBonus = async () => {
-    try {
-      const res = await apiRequest<{ ok: boolean; reward?: number; amount?: number; error?: string }>(
-        '/api/bonus/claim',
-        { method: 'POST' },
-      );
-      const added = res.reward ?? res.amount ?? config.bonus_amount;
-      showToast(`Daily bonus claimed: +₹${added}!`);
-      await loadWorkspace();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Bonus claim failed', 'error');
-    }
-  };
-
-  const handleSubmitSurvey = async (answers: { q1: string; q2: string; q3: string; q4: string; q5: string }) => {
-    try {
-      await apiRequest('/api/survey', { method: 'POST', body: JSON.stringify(answers) });
-      showToast('2027 check-in saved!');
-      await loadWorkspace();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Could not save check-in', 'error');
-    }
-  };
-
-  const handleWithdraw = async () => {
-    try {
-      const res = await apiRequest<{ ok: boolean; withdrawal?: WithdrawalRecord; remainingFunds?: number }>(
-        '/api/withdraw',
-        { method: 'POST' },
-      );
-      showToast(`Instant ₹${res.withdrawal?.gross_amount ?? config.withdraw_amount ?? 10} code delivered!`);
-      await loadWorkspace();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Withdrawal failed', 'error');
-    }
-  };
-
-  const handleRedeemGiftcode = async (code: string) => {
-    try {
-      const res = await apiRequest<{ ok: boolean; reward?: number; amount?: number }>(
-        '/api/giftcode/redeem',
-        { method: 'POST', body: JSON.stringify({ code }) },
-      );
-      const added = res.reward ?? res.amount ?? 0;
-      showToast(`Gift code redeemed: +₹${added}!`);
-      await loadWorkspace();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Invalid gift code', 'error');
-    }
-  };
-
-  if (initLoading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center px-4">
-        <div className="text-center space-y-3">
-          <div className="mx-auto h-12 w-12 rounded-2xl bg-gradient-to-br from-emerald-500 to-blue-600 text-white flex items-center justify-center shadow-lg shadow-emerald-500/20">
-            <Sparkles className="h-6 w-6 animate-pulse" />
-          </div>
-          <p className="text-sm font-semibold text-slate-600">Loading CASH RC 2027…</p>
-        </div>
-      </div>
-    );
-  }
-
-  const gateBlocked =
-    !gate.channels_passed || (config.device_verify_enabled && !gate.device_verified);
-
-  if (gateBlocked) {
-    return (
-      <>
-        <StrictGate
-          gate={gate}
-          isPreviewMode={isPreviewMode}
-          loading={actionLoading}
-          onJoinPreviewChannel={handleJoinPreviewChannel}
-          onConfirmAllPreview={handleConfirmAllPreview}
-          onVerifyChannels={handleVerifyChannels}
-          onVerifyDevice={handleVerifyDevice}
-        />
-        {toast && (
-          <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl text-sm font-semibold shadow-lg text-white bg-slate-900">
-            {toast.msg}
-          </div>
-        )}
-      </>
-    );
-  }
-
-  const currentUser = user || {
-    tg_id: previewTgId,
-    username: 'member',
-    first_name: 'Member',
-    balance: 0,
-    pending_penalty: 0,
-    total_earned: 0,
-    total_withdrawn: 0,
-    refer_count: 0,
-    device_verified: true,
-    survey_completed: false,
-  };
-
-  const showLiveFundsFooter = activeTab !== 'home' && activeTab !== 'withdraw';
-  const unitValue = Math.max(1, config.net_rc_value || config.withdraw_amount || 10);
-  const availablePayouts = Math.max(0, Math.floor(config.total_funds / unitValue));
+  const isSuccess = view === 'verified' || view === 'already_verified';
+  const isBlocked = view === 'blocked';
+  const isScanning = view === 'initializing' || view === 'verifying';
 
   return (
-    <div className="min-h-screen flex flex-col">
-      {/* Light 3-Zone Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/90 backdrop-blur-md">
-        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
-          <button
-            type="button"
-            onClick={() => handleSelectTab('home')}
-            className="flex items-center gap-2.5 shrink-0"
-          >
-            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-500 to-blue-600 text-white shadow-sm">
-              <Sparkles className="h-4.5 w-4.5" />
-            </span>
-            <span className="font-display text-lg font-bold tracking-tight brand-gradient-text">
-              CASH RC 2027
-            </span>
-          </button>
+    <main className="min-h-screen w-full flex flex-col items-center justify-center px-4 py-8">
+      <div className="w-full max-w-[400px] gate-card p-6 sm:p-7 animate-rise">
+        {/* Header */}
+        <div className="text-center mb-6">
+          <div className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-400">
+            Device Shield
+          </div>
+          <h1 className="font-display text-2xl font-bold tracking-tight mt-1 brand-gradient-text">
+            CASH RC 2027
+          </h1>
+          <p className="text-xs text-slate-500 mt-1">
+            One-time security verification for {BOT_HANDLE}
+          </p>
+        </div>
 
-          <nav className="hidden md:flex items-center gap-1" aria-label="Primary navigation">
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const active = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => handleSelectTab(item.id)}
-                  className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-3.5 text-sm font-semibold whitespace-nowrap transition ${
-                    active
-                      ? 'bg-emerald-50 text-emerald-700'
-                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+        {/* Concentric Animated Shield Ring */}
+        <div className="flex justify-center my-6">
+          <div className="relative h-32 w-32 flex items-center justify-center">
+            {/* Soft outer pulse halo */}
+            <div
+              className={`absolute inset-0 rounded-full animate-pulse-halo ${
+                isSuccess
+                  ? 'bg-emerald-200/70'
+                  : isBlocked || view === 'channels_missing'
+                    ? 'bg-rose-200/70'
+                    : 'bg-blue-200/70'
+              }`}
+            />
+
+            {/* Outer spinning radar ring */}
+            <div
+              className={`absolute inset-1 rounded-full border-2 border-transparent ${
+                isScanning ? 'animate-radar' : ''
+              } ${
+                isSuccess
+                  ? 'border-t-emerald-500 border-r-emerald-300 border-b-emerald-500 border-l-emerald-300'
+                  : isBlocked || view === 'channels_missing'
+                    ? 'border-t-rose-500 border-r-rose-300 border-b-rose-500 border-l-rose-300'
+                    : 'border-t-emerald-500 border-r-blue-500 border-b-transparent border-l-blue-300'
+              }`}
+            />
+
+            {/* Inner counter-spinning dashed ring */}
+            <div
+              className={`absolute inset-4 rounded-full border border-dashed ${
+                isScanning ? 'animate-radar-reverse' : ''
+              } ${
+                isSuccess
+                  ? 'border-emerald-300'
+                  : isBlocked || view === 'channels_missing'
+                    ? 'border-rose-300'
+                    : 'border-slate-300'
+              }`}
+            />
+
+            {/* Center icon disc */}
+            <div
+              className={`relative h-16 w-16 rounded-2xl flex items-center justify-center shadow-sm border ${
+                isSuccess
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-600'
+                  : isBlocked || view === 'channels_missing'
+                    ? 'bg-rose-50 border-rose-200 text-rose-600'
+                    : 'bg-white border-slate-200 text-blue-600'
+              }`}
+            >
+              {isSuccess ? (
+                <ShieldCheck className="h-8 w-8" />
+              ) : isBlocked || view === 'channels_missing' ? (
+                <ShieldAlert className="h-8 w-8" />
+              ) : (
+                <Shield className="h-8 w-8" />
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Dynamic Status Body */}
+        {view === 'initializing' && (
+          <div className="text-center space-y-2 py-2">
+            <h2 className="font-display text-lg font-semibold text-slate-900">
+              Validating Telegram Session
+            </h2>
+            <p className="text-sm text-slate-500">
+              Confirming authentication and channel membership before scanning this device.
+            </p>
+          </div>
+        )}
+
+        {view === 'preview_ready' && (
+          <div className="space-y-4">
+            <div className="text-center space-y-1.5">
+              <h2 className="font-display text-lg font-semibold text-slate-900">
+                Ready to Verify Device
+              </h2>
+              <p className="text-sm text-slate-500">
+                Browser preview mode is active. Run the one-time Device Shield scan to test the gate sequence.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void runVerification()}
+              className="w-full py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white text-sm font-semibold transition flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Shield className="h-4 w-4" />
+              Start Device Verification
+            </button>
+          </div>
+        )}
+
+        {view === 'verifying' && (
+          <div className="space-y-4">
+            <div className="text-center">
+              <h2 className="font-display text-lg font-semibold text-slate-900">
+                Scanning Device{firstName ? `, ${firstName}` : ''}
+              </h2>
+              <div className="mt-2 inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-slate-100 border border-slate-200 font-mono text-xs text-slate-600">
+                <span>ID:</span>
+                <span className="font-semibold text-slate-900">{maskedHash}</span>
+              </div>
+            </div>
+
+            {/* Progress bar */}
+            <div className="w-full h-2 rounded-full bg-slate-100 overflow-hidden border border-slate-200/80">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-blue-600 transition-all duration-300 ease-out"
+                style={{ width: `${progress}%` }}
+              />
+            </div>
+
+            {/* 4 Check Steps */}
+            <ul className="space-y-2.5 pt-1">
+              {steps.map((step) => (
+                <li
+                  key={step.id}
+                  className={`flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border text-xs transition ${
+                    step.status === 'done'
+                      ? 'bg-emerald-50/70 border-emerald-200/80 text-emerald-900'
+                      : step.status === 'failed'
+                        ? 'bg-rose-50/80 border-rose-200 text-rose-900'
+                        : step.status === 'running'
+                          ? 'bg-blue-50/70 border-blue-200 text-blue-900 font-medium'
+                          : 'bg-slate-50/70 border-slate-200/70 text-slate-500'
                   }`}
                 >
-                  <Icon className="h-4 w-4" />
-                  {item.label}
-                </button>
-              );
-            })}
-          </nav>
-
-          <button
-            type="button"
-            onClick={() => handleSelectTab('withdraw')}
-            className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 font-mono text-sm font-bold text-white tabular-nums shadow-sm transition hover:bg-emerald-700"
-          >
-            <Wallet className="h-4 w-4" />
-            ₹{currentUser.balance}
-          </button>
-        </div>
-      </header>
-
-      {/* Main Content */}
-      <main className="mx-auto w-full max-w-6xl flex-1 px-4 sm:px-6 pt-5 pb-28 md:pb-10 space-y-5">
-        {activeTab === 'home' && (
-          <SurveyAndCountdown
-            user={currentUser}
-            config={config}
-            bonus={bonus}
-            survey={survey}
-            onSubmitSurvey={handleSubmitSurvey}
-            onNavigate={handleSelectTab}
-          />
+                  <span className="flex items-center gap-2.5">
+                    <StepIcon id={step.id} />
+                    <span>{step.label}</span>
+                  </span>
+                  <span className="shrink-0">
+                    {step.status === 'running' && (
+                      <Loader2 className="h-4 w-4 text-blue-600 animate-spin" />
+                    )}
+                    {step.status === 'done' && (
+                      <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                    )}
+                    {step.status === 'failed' && (
+                      <XCircle className="h-4 w-4 text-rose-600" />
+                    )}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
         )}
 
-        {activeTab === 'bonus' && (
-          <BonusTab
-            user={currentUser}
-            config={config}
-            bonus={bonus}
-            onClaim={handleClaimBonus}
-          />
-        )}
-
-        {activeTab === 'refer' && (
-          <ReferTab
-            user={currentUser}
-            config={config}
-            referLink={referLink}
-            referrals={referrals}
-            leaderboard={leaderboard}
-            onToast={showToast}
-          />
-        )}
-
-        {activeTab === 'withdraw' && (
-          <WithdrawTab
-            user={currentUser}
-            config={config}
-            withdrawals={withdrawals}
-            onWithdraw={handleWithdraw}
-            onToast={showToast}
-          />
-        )}
-
-        {activeTab === 'giftcode' && (
-          <GiftcodeTab config={config} onRedeem={handleRedeemGiftcode} />
-        )}
-
-        {activeTab === 'profile' && (
-          <ProfileTab
-            user={currentUser}
-            config={config}
-            survey={survey}
-            withdrawals={withdrawals}
-            onToast={showToast}
-          />
-        )}
-
-        {showLiveFundsFooter && (
-          <div className="app-card px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs bg-white">
-            <div className="flex items-center gap-2">
-              <span className="h-2 w-2 rounded-full bg-emerald-500" />
-              <span className="font-semibold text-slate-700">Live Funds Pool</span>
+        {(view === 'verified' || view === 'already_verified') && (
+          <div className="space-y-4 text-center">
+            <div className="space-y-1.5">
+              <h2 className="font-display text-lg font-semibold text-emerald-700">
+                {view === 'already_verified'
+                  ? 'Device Already Verified — Returning to Bot'
+                  : 'Verified — Returning to Bot'}
+              </h2>
+              <p className="text-sm text-slate-500">
+                {closingHint
+                  ? `Tap below to return to ${BOT_HANDLE} in Telegram.`
+                  : 'Syncing your access with Telegram and closing this screen automatically.'}
+              </p>
             </div>
-            <div className="flex items-center gap-3 font-mono tabular-nums">
-              <span className="font-bold text-slate-900">
-                ₹{config.total_funds.toLocaleString('en-IN')}
-              </span>
-              <span className="text-slate-500">
-                {availablePayouts} × ₹{config.withdraw_amount || 10} ready
-              </span>
+
+            {view === 'verified' && (
+              <div className="flex items-center justify-between px-4 py-3 rounded-xl bg-slate-50 border border-slate-200 text-xs font-mono">
+                <span className="text-slate-500">
+                  Hash <strong className="text-slate-900">{maskedHash}</strong>
+                </span>
+                <span className="text-slate-500">
+                  Epoch <strong className="text-emerald-700">v{epoch}</strong>
+                </span>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={handleReturnToBot}
+              className="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white text-sm font-semibold transition flex items-center justify-center gap-2 cursor-pointer"
+            >
+              Return to {BOT_HANDLE}
+              <ArrowUpRight className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
+        {view === 'channels_missing' && (
+          <div className="space-y-4 text-center">
+            <div className="space-y-1.5">
+              <h2 className="font-display text-lg font-semibold text-slate-900">
+                Return to {BOT_HANDLE}
+              </h2>
+              <p className="text-sm text-slate-500">
+                {errorMessage ||
+                  'Join all required channels inside the bot first, then reopen Device Verification.'}
+              </p>
+            </div>
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={handleReturnToBot}
+                className="w-full py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white text-sm font-semibold transition flex items-center justify-center gap-2 cursor-pointer"
+              >
+                Open {BOT_HANDLE}
+                <ArrowUpRight className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void checkGateStatus()}
+                className="w-full py-2.5 px-4 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-sm font-medium transition flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <RefreshCw className="h-4 w-4" />
+                Re-check Status
+              </button>
             </div>
           </div>
         )}
-      </main>
 
-      {/* Mobile Bottom Navigation */}
-      <nav
-        aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur-md pb-safe"
-      >
-        <div className="grid grid-cols-6">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => handleSelectTab(item.id)}
-                className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition ${
-                  active ? 'text-emerald-700' : 'text-slate-500'
-                }`}
-              >
-                <Icon className={`h-5 w-5 ${active ? 'stroke-[2.25]' : ''}`} />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+        {view === 'blocked' && (
+          <div className="space-y-4 text-center">
+            <div className="space-y-1.5">
+              <h2 className="font-display text-lg font-semibold text-rose-700">
+                {blockedTitle}
+              </h2>
+              <p className="text-sm text-slate-500">
+                {errorMessage || 'Device verification could not be completed.'}
+              </p>
+            </div>
+            {maskedHash !== '***------' && (
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-rose-50 border border-rose-200 font-mono text-xs text-rose-700">
+                <span>Ref:</span>
+                <span className="font-semibold">{maskedHash}</span>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={handleReturnToBot}
+              className="w-full py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white text-sm font-semibold transition flex items-center justify-center gap-2 cursor-pointer"
+            >
+              Return to {BOT_HANDLE}
+              <ArrowUpRight className="h-4 w-4" />
+            </button>
+          </div>
+        )}
 
-      {/* Toast Notification */}
-      {toast && (
-        <div
-          role="status"
-          className={`fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 rounded-xl px-4 py-2.5 text-sm font-semibold text-white shadow-lg transition ${
-            toast.tone === 'error' ? 'bg-rose-600' : 'bg-slate-900'
-          }`}
-        >
-          {toast.msg}
-        </div>
-      )}
-    </div>
+        {/* Minimal footer note */}
+        <p className="mt-6 pt-4 border-t border-slate-100 text-center text-[11px] text-slate-400">
+          {previewMode
+            ? 'Preview session active — no account balances or payouts are accessible here.'
+            : 'No wallet, payout, or admin controls exist in this verification gate.'}
+        </p>
+      </div>
+    </main>
   );
 }
 

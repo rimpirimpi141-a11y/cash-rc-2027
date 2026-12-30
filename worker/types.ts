@@ -65,6 +65,7 @@ export interface SettingsMap {
   leave_penalty: number;
   leave_window_hours: number;
   device_verify_enabled: boolean;
+  device_epoch: number;
   logs_channel_id: string;
   total_funds: number;
   extra_admin_ids: string;

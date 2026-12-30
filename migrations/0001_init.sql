@@ -181,6 +181,7 @@ INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES
   ('leave_penalty', '1', strftime('%s', 'now') * 1000),
   ('leave_window_hours', '30', strftime('%s', 'now') * 1000),
   ('device_verify_enabled', '1', strftime('%s', 'now') * 1000),
+  ('device_epoch', '1', strftime('%s', 'now') * 1000),
   ('logs_channel_id', '', strftime('%s', 'now') * 1000),
   ('total_funds', '0', strftime('%s', 'now') * 1000),
   ('extra_admin_ids', '', strftime('%s', 'now') * 1000),
