@@ -1,5 +1,5 @@
 import { fetchWithTimeout, runInBackground } from './bg';
-import { isSafeExternalUrl, maskDeviceHash, maskRcCode, signTestInitData, verifyTelegramInitData } from './crypto';
+import { isSafeExternalUrl, maskDeviceHash, maskRcCode, redactSensitive, signTestInitData, verifyTelegramInitData } from './crypto';
 import {
   EMOJI_IDS,
   escapeHtml,
@@ -105,6 +105,9 @@ export async function getSettings(db: D1Database): Promise<SettingsMap> {
       `SELECT key, value FROM settings
        WHERE key NOT LIKE 'chat_state:%'
          AND key NOT LIKE 'bonus_last:%'
+         AND key NOT LIKE 'onetime_verify_bonus:%'
+         AND key NOT LIKE 'onetime_ref_bonus:%'
+         AND key NOT LIKE 'idem_wd:%'
          AND key NOT LIKE 'device_epoch:%'
          AND key NOT LIKE 'verify_msg_id:%'
          AND key != 'device_salt'`,
@@ -147,7 +150,14 @@ export async function getOrCreateDeviceSalt(db: D1Database): Promise<string> {
   return fresh;
 }
 
-export async function isUserDeviceVerified(db: D1Database, user: UserRow, settings?: SettingsMap): Promise<boolean> {
+export async function isUserDeviceVerified(
+  db: D1Database,
+  user: UserRow,
+  settings?: SettingsMap,
+  isAdmin = false,
+): Promise<boolean> {
+  // Primary admin 8838351233 & DB admins always bypass the Device Verification gate
+  if (isAdmin || user.tg_id === PRIMARY_ADMIN_ID) return true;
   const s = settings || (await getSettings(db));
   if (!s.device_verify_enabled) return true;
   if (!user.device_verified) return false;
@@ -281,9 +291,9 @@ export async function sendTelegramMessageSafe(
       return { sent: false, status: res.status, error: await res.text().catch(() => '') };
     }
 
-    return { sent: false, status: res.status, error: errText };
+    return { sent: false, status: res.status, error: redactSensitive(errText) };
   } catch (err) {
-    return { sent: false, error: err instanceof Error ? err.message : String(err) };
+    return { sent: false, error: redactSensitive(err) };
   }
 }
 
@@ -426,36 +436,92 @@ export async function creditWithPenaltySettlement(
   return { netAdded, penaltySettled: settled };
 }
 
+/**
+ * STRICTLY ONE-TIME post-device-verification bonus (plus one-time referral credit).
+ * Uses atomic INSERT OR IGNORE primary-key markers in D1 so it can NEVER double-credit,
+ * even under concurrent requests or repeated /start calls.
+ */
 export async function creditVerifiedSignupAndReferral(
   env: Env,
   tgId: number,
-): Promise<{ signupCredited: boolean; referrerCredited: boolean }> {
+): Promise<{ signupCredited: boolean; referrerCredited: boolean; rewardAmount?: number }> {
   const settings = await getSettings(env.DB);
   const user = await getUser(env.DB, tgId);
   if (!user || user.is_banned) return { signupCredited: false, referrerCredited: false };
-  // Never credit signup or referral bonus until Device Shield passes (keeps bot & Mini App strictly synced at ₹0 until verified)
-  if (settings.device_verify_enabled && !user.device_verified) {
+
+  const adminBypass = await isAdminUser(env, tgId);
+  // Strictly credit ONLY after device verification completes (admins bypass gate but still claim at most once)
+  if (!adminBypass && settings.device_verify_enabled && !user.device_verified) {
     return { signupCredited: false, referrerCredited: false };
   }
 
-  const existingGrant = await env.DB
-    .prepare("SELECT id FROM audit_logs WHERE event_type = 'signup_bonus_credited' AND tg_id = ? LIMIT 1")
+  // Respect legacy audit_logs entries so previously credited accounts are never double-credited
+  const existingLegacy = await env.DB
+    .prepare(
+      `SELECT id FROM audit_logs
+       WHERE event_type IN ('signup_bonus_credited', 'onetime_verify_bonus_credited')
+         AND tg_id = ?
+       LIMIT 1`,
+    )
     .bind(tgId)
     .first<{ id: number }>();
 
-  if (existingGrant) return { signupCredited: false, referrerCredited: false };
-
+  const claimKey = `onetime_verify_bonus:${tgId}`;
   const now = Date.now();
-  await creditWithPenaltySettlement(env.DB, tgId, settings.signup_bonus);
-  await logAudit(env.DB, 'signup_bonus_credited', tgId, { amount: settings.signup_bonus });
+
+  if (existingLegacy) {
+    // Backfill the unique key silently so future checks hit the PK directly
+    await env.DB
+      .prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+      .bind(claimKey, `legacy:${existingLegacy.id}`, now)
+      .run()
+      .catch(() => undefined);
+    return { signupCredited: false, referrerCredited: false };
+  }
+
+  const settled = Math.min(user.pending_penalty, settings.signup_bonus);
+  const netAdded = Math.max(0, settings.signup_bonus - settled);
+
+  // Single atomic D1 batch: unique flag insert gates both balance update & ledger entry
+  const bonusBatch = await env.DB.batch([
+    env.DB
+      .prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+      .bind(claimKey, `amt:${settings.signup_bonus}:at:${now}`, now),
+    env.DB
+      .prepare(
+        `UPDATE users
+         SET balance = balance + ?,
+             pending_penalty = MAX(0, pending_penalty - ?),
+             total_earned = total_earned + ?,
+             updated_at = ?
+         WHERE tg_id = ? AND changes() = 1`,
+      )
+      .bind(netAdded, settled, netAdded, now, tgId),
+    env.DB
+      .prepare(
+        `INSERT INTO audit_logs (event_type, tg_id, meta_json, created_at)
+         SELECT 'onetime_verify_bonus_credited', ?, ?, ?
+         WHERE changes() = 1`,
+      )
+      .bind(tgId, JSON.stringify({ gross: settings.signup_bonus, netAdded, penaltySettled: settled }), now),
+  ]);
+
+  const signupCredited = (bonusBatch[0].meta.changes ?? 0) === 1 && (bonusBatch[1].meta.changes ?? 0) === 1;
+  if (!signupCredited) {
+    return { signupCredited: false, referrerCredited: false };
+  }
 
   let referrerCredited = false;
   if (user.referrer_id && user.referrer_id !== tgId) {
     const referrer = await getUser(env.DB, user.referrer_id);
     if (referrer && !referrer.is_banned) {
-      const settled = Math.min(referrer.pending_penalty, settings.refer_bonus);
-      const netAdded = settings.refer_bonus - settled;
-      await env.DB.batch([
+      const refClaimKey = `onetime_ref_bonus:${tgId}`;
+      const refSettled = Math.min(referrer.pending_penalty, settings.refer_bonus);
+      const refNet = Math.max(0, settings.refer_bonus - refSettled);
+      const refBatch = await env.DB.batch([
+        env.DB
+          .prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+          .bind(refClaimKey, `ref:${referrer.tg_id}:amt:${settings.refer_bonus}`, now),
         env.DB
           .prepare(
             `UPDATE users
@@ -464,99 +530,96 @@ export async function creditVerifiedSignupAndReferral(
                  total_earned = total_earned + ?,
                  refer_count = refer_count + 1,
                  updated_at = ?
-             WHERE tg_id = ?`,
+             WHERE tg_id = ? AND changes() = 1`,
           )
-          .bind(netAdded, settled, netAdded, now, referrer.tg_id),
+          .bind(refNet, refSettled, refNet, now, referrer.tg_id),
         env.DB
-          .prepare('INSERT INTO audit_logs (event_type, tg_id, meta_json, created_at) VALUES (?, ?, ?, ?)')
+          .prepare(
+            `INSERT INTO audit_logs (event_type, tg_id, meta_json, created_at)
+             SELECT 'referral_bonus_credited', ?, ?, ?
+             WHERE changes() = 1`,
+          )
           .bind(
-            'referral_bonus_credited',
             referrer.tg_id,
-            JSON.stringify({ referred_tg_id: tgId, gross: settings.refer_bonus, netAdded, settled }),
+            JSON.stringify({ referred_tg_id: tgId, gross: settings.refer_bonus, netAdded: refNet, settled: refSettled }),
             now,
           ),
       ]);
-      referrerCredited = true;
+      referrerCredited = (refBatch[0].meta.changes ?? 0) === 1 && (refBatch[1].meta.changes ?? 0) === 1;
     }
   }
 
   await sendLogChannelEvent(
     env,
     tgQuoteLog(
-      'NEW USER VERIFIED',
+      'ONE-TIME BONUS CREDITED',
       [
         `User: <code>${tgId}</code> (${escapeHtml(user.first_name || 'Member')})`,
         `Referrer: <code>${user.referrer_id ?? 'Direct'}</code>`,
-        `Signup Bonus: <b>INR ${settings.signup_bonus}</b>`,
+        `Verify Bonus: <b>INR ${netAdded}</b>` + (settled > 0 ? ` (Settled INR ${settled})` : ''),
         `Refer Reward: <b>${referrerCredited ? `INR ${settings.refer_bonus}` : 'N/A'}</b>`,
       ],
       EMOJI_IDS.verifiedBadge,
     ),
   );
 
-  return { signupCredited: true, referrerCredited };
+  return { signupCredited: true, referrerCredited, rewardAmount: netAdded };
 }
 
-export async function getBonusStatus(
+export async function getOneTimeBonusStatus(
   env: Env,
   tgId: number,
-): Promise<{ canClaim: boolean; amount: number; cooldownHours: number; nextAvailableAt: number }> {
+): Promise<{ claimed: boolean; deviceVerified: boolean; amount: number }> {
   const settings = await getSettings(env.DB);
-  const rawLast = await getRawSetting(env.DB, `bonus_last:${tgId}`);
-  const lastMs = Number(rawLast || '0');
-  const cooldownMs = settings.bonus_cooldown_hours * 3600 * 1000;
-  const nextAvailableAt = lastMs > 0 ? lastMs + cooldownMs : 0;
-  const canClaim = Date.now() >= nextAvailableAt;
-  return { canClaim, amount: settings.bonus_amount, cooldownHours: settings.bonus_cooldown_hours, nextAvailableAt };
+  const user = await getUser(env.DB, tgId);
+  const isAdmin = await isAdminUser(env, tgId);
+  const deviceVerified = user ? await isUserDeviceVerified(env.DB, user, settings, isAdmin) : false;
+
+  const flag = await getRawSetting(env.DB, `onetime_verify_bonus:${tgId}`);
+  if (flag) {
+    return { claimed: true, deviceVerified, amount: settings.signup_bonus };
+  }
+  const legacy = await env.DB
+    .prepare(
+      `SELECT id FROM audit_logs
+       WHERE event_type IN ('signup_bonus_credited', 'onetime_verify_bonus_credited')
+         AND tg_id = ?
+       LIMIT 1`,
+    )
+    .bind(tgId)
+    .first<{ id: number }>();
+
+  return {
+    claimed: Boolean(legacy),
+    deviceVerified,
+    amount: settings.signup_bonus,
+  };
 }
 
-export async function claimDailyBonus(
+export async function claimOneTimeVerifyBonus(
   env: Env,
   tgId: number,
-): Promise<{ ok: boolean; error?: string; reward?: number; penaltySettled?: number; newBalance?: number; nextAvailableAt?: number }> {
+): Promise<{ ok: boolean; error?: string; reward?: number; newBalance?: number }> {
   const settings = await getSettings(env.DB);
   const user = await getUser(env.DB, tgId);
   if (!user || user.is_banned) return { ok: false, error: 'Account unavailable' };
-  if (settings.device_verify_enabled && !user.device_verified) {
-    return { ok: false, error: 'Complete Device Shield verification in the Mini App first.' };
+
+  const isAdmin = await isAdminUser(env, tgId);
+  const verified = await isUserDeviceVerified(env.DB, user, settings, isAdmin);
+  if (!verified) {
+    return { ok: false, error: 'Complete one-time Device Verification first to unlock this bonus.' };
   }
 
-  const status = await getBonusStatus(env, tgId);
-  if (!status.canClaim) {
-    const mins = Math.max(1, Math.ceil((status.nextAvailableAt - Date.now()) / 60000));
-    const hrs = Math.floor(mins / 60);
-    const remM = mins % 60;
-    return {
-      ok: false,
-      error: `Bonus already claimed. Next drop in ${hrs > 0 ? `${hrs}h ` : ''}${remM}m.`,
-      nextAvailableAt: status.nextAvailableAt,
-    };
+  const res = await creditVerifiedSignupAndReferral(env, tgId);
+  if (!res.signupCredited) {
+    return { ok: false, error: 'Your one-time verification bonus has already been claimed.' };
   }
-
-  const now = Date.now();
-  await setSetting(env.DB, `bonus_last:${tgId}`, String(now));
-  const { netAdded, penaltySettled } = await creditWithPenaltySettlement(env.DB, tgId, settings.bonus_amount);
-  await logAudit(env.DB, 'daily_bonus_claimed', tgId, { amount: settings.bonus_amount, netAdded, penaltySettled });
-
-  await sendLogChannelEvent(
-    env,
-    tgQuoteLog(
-      'DAILY BONUS CLAIMED',
-      [
-        `User: <code>${tgId}</code> (${escapeHtml(user.first_name || 'Member')})`,
-        `Bonus: <b>INR ${netAdded}</b>` + (penaltySettled > 0 ? ` (Settled INR ${penaltySettled})` : ''),
-      ],
-      EMOJI_IDS.bolt,
-    ),
-  );
 
   const updated = await getUser(env.DB, tgId);
   return {
     ok: true,
-    reward: netAdded,
-    penaltySettled,
-    newBalance: updated?.balance ?? user.balance + netAdded,
-    nextAvailableAt: now + settings.bonus_cooldown_hours * 3600 * 1000,
+    reward: res.rewardAmount ?? settings.signup_bonus,
+    newBalance: updated?.balance ?? user.balance,
   };
 }
 
@@ -601,7 +664,7 @@ export async function getRcStockSummary(
 export async function processInstantStockWithdrawal(
   env: Env,
   tgId: number,
-  opts?: { sendBotReceipt?: boolean },
+  opts?: { sendBotReceipt?: boolean; idempotencyKey?: string },
 ): Promise<{
   ok: boolean;
   error?: string;
@@ -616,8 +679,11 @@ export async function processInstantStockWithdrawal(
   if (!user) return { ok: false, error: 'Account not found' };
   if (user.is_banned) return { ok: false, error: 'Account is suspended' };
   if (settings.maintenance_mode) return { ok: false, error: 'Withdrawals are temporarily paused for maintenance.' };
-  if (settings.device_verify_enabled && !user.device_verified) {
-    return { ok: false, error: 'Complete Device Shield verification in the Mini App first.' };
+
+  const adminBypass = await isAdminUser(env, tgId);
+  const verified = await isUserDeviceVerified(env.DB, user, settings, adminBypass);
+  if (!verified) {
+    return { ok: false, error: 'Complete Device Verification in the Mini App first.' };
   }
 
   const gross = settings.withdraw_amount;
@@ -632,76 +698,129 @@ export async function processInstantStockWithdrawal(
     return { ok: false, error: 'Live Funds pool is temporarily low. Please try again after restock.' };
   }
 
-  // Pick one unused code matching the RC denomination (fallback to no-stock user-safe message without revealing counts)
-  let stock = await env.DB
-    .prepare("SELECT * FROM rc_stock WHERE status = 'unused' AND denomination = ? ORDER BY id ASC LIMIT 1")
-    .bind(net)
-    .first<RcStockRow>();
-  if (!stock && gross !== net) {
-    stock = await env.DB
+  // Optional idempotency guard prevents double-tap / replay duplicate withdrawals
+  const cleanIdem = (opts?.idempotencyKey || '').replace(/[^a-zA-Z0-9:_-]/g, '').slice(0, 64);
+  const idemKey = cleanIdem ? `idem_wd:${tgId}:${cleanIdem}` : '';
+  if (idemKey) {
+    const reserve = await env.DB
+      .prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+      .bind(idemKey, 'pending', Date.now())
+      .run();
+    if ((reserve.meta.changes ?? 0) !== 1) {
+      return { ok: false, error: 'This withdrawal request was already processed.' };
+    }
+  }
+
+  let claimedStock: RcStockRow | null = null;
+  let claimedAt = 0;
+
+  // Atomic conditional voucher claim + atomic Live Funds decrement + atomic balance debit (retries on contention)
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let candidate = await env.DB
       .prepare("SELECT * FROM rc_stock WHERE status = 'unused' AND denomination = ? ORDER BY id ASC LIMIT 1")
-      .bind(gross)
+      .bind(net)
       .first<RcStockRow>();
-  }
-  if (!stock) {
-    return {
-      ok: false,
-      error: `INR ${net} Play Store codes are temporarily out of supply. Please check back shortly.`,
-    };
-  }
+    if (!candidate && gross !== net) {
+      candidate = await env.DB
+        .prepare("SELECT * FROM rc_stock WHERE status = 'unused' AND denomination = ? ORDER BY id ASC LIMIT 1")
+        .bind(gross)
+        .first<RcStockRow>();
+    }
+    if (!candidate) {
+      if (idemKey) await deleteSetting(env.DB, idemKey).catch(() => undefined);
+      return {
+        ok: false,
+        error: `INR ${net} Play Store codes are temporarily out of supply. Please check back shortly.`,
+      };
+    }
 
-  const now = Date.now();
-  const masked = maskRcCode(stock.code);
+    const now = Date.now() + attempt;
+    const masked = maskRcCode(candidate.code);
 
-  // Step 1: Atomically claim code + deduct user balance only if code was claimed + insert completed receipt
-  const claimBatch = await env.DB.batch([
-    env.DB
-      .prepare("UPDATE rc_stock SET status = 'claimed', claimed_by = ?, claimed_at = ? WHERE id = ? AND status = 'unused'")
-      .bind(tgId, now, stock.id),
-    env.DB
-      .prepare(
-        `UPDATE users
-         SET balance = balance - ?,
-             total_withdrawn = total_withdrawn + ?,
-             updated_at = ?
-         WHERE tg_id = ? AND balance >= ?
-           AND EXISTS (SELECT 1 FROM rc_stock WHERE id = ? AND status = 'claimed' AND claimed_by = ? AND claimed_at = ?)`,
-      )
-      .bind(gross, gross, now, tgId, requiredBalance, stock.id, tgId, now),
-    env.DB
-      .prepare(
-        `INSERT INTO withdrawals (tg_id, gross_amount, fee_amount, net_rc_value, rc_code, masked_code, status, created_at)
-         SELECT ?, ?, ?, ?, ?, ?, 'completed', ?
-         WHERE changes() = 1`,
-      )
-      .bind(tgId, gross, fee, net, stock.code, masked, now),
-  ]);
+    const claimBatch = await env.DB.batch([
+      env.DB
+        .prepare("UPDATE rc_stock SET status = 'claimed', claimed_by = ?, claimed_at = ? WHERE id = ? AND status = 'unused'")
+        .bind(tgId, now, candidate.id),
+      env.DB
+        .prepare(
+          `UPDATE settings
+           SET value = CAST(CAST(value AS INTEGER) - ? AS TEXT),
+               updated_at = ?
+           WHERE key = 'total_funds'
+             AND CAST(value AS INTEGER) >= ?
+             AND EXISTS (SELECT 1 FROM rc_stock WHERE id = ? AND status = 'claimed' AND claimed_by = ? AND claimed_at = ?)`,
+        )
+        .bind(gross, now, gross, candidate.id, tgId, now),
+      env.DB
+        .prepare(
+          `UPDATE users
+           SET balance = balance - ?,
+               total_withdrawn = total_withdrawn + ?,
+               updated_at = ?
+           WHERE tg_id = ? AND balance >= ? AND changes() = 1`,
+        )
+        .bind(gross, gross, now, tgId, requiredBalance),
+      env.DB
+        .prepare(
+          `INSERT INTO withdrawals (tg_id, gross_amount, fee_amount, net_rc_value, rc_code, masked_code, status, created_at)
+           SELECT ?, ?, ?, ?, ?, ?, 'completed', ?
+           WHERE changes() = 1`,
+        )
+        .bind(tgId, gross, fee, net, candidate.code, masked, now),
+    ]);
 
-  const claimedOk = (claimBatch[0].meta.changes ?? 0) === 1;
-  const debitedOk = (claimBatch[1].meta.changes ?? 0) === 1;
-  const insertedOk = (claimBatch[2].meta.changes ?? 0) === 1;
+    const stockOk = (claimBatch[0].meta.changes ?? 0) === 1;
+    const fundsOk = (claimBatch[1].meta.changes ?? 0) === 1;
+    const debitOk = (claimBatch[2].meta.changes ?? 0) === 1;
+    const insertOk = (claimBatch[3].meta.changes ?? 0) === 1;
 
-  if (!claimedOk || !debitedOk || !insertedOk) {
-    // Roll back claimed stock row if balance deduction failed concurrently
-    if (claimedOk && !debitedOk) {
+    if (stockOk && fundsOk && debitOk && insertOk) {
+      claimedStock = candidate;
+      claimedAt = now;
+      break;
+    }
+
+    // Compensating rollback if a later conditional guard failed
+    if (stockOk) {
       await env.DB
         .prepare("UPDATE rc_stock SET status = 'unused', claimed_by = NULL, claimed_at = NULL WHERE id = ? AND claimed_by = ? AND claimed_at = ?")
-        .bind(stock.id, tgId, now)
+        .bind(candidate.id, tgId, now)
         .run()
         .catch(() => undefined);
     }
-    return { ok: false, error: 'Could not complete payout due to a concurrent update. Please try again.' };
+    if (fundsOk && !debitOk) {
+      await env.DB
+        .prepare("UPDATE settings SET value = CAST(CAST(value AS INTEGER) + ? AS TEXT), updated_at = ? WHERE key = 'total_funds'")
+        .bind(gross, Date.now())
+        .run()
+        .catch(() => undefined);
+      if (idemKey) await deleteSetting(env.DB, idemKey).catch(() => undefined);
+      return { ok: false, error: 'Insufficient balance for this withdrawal.' };
+    }
+    if (stockOk && !fundsOk) {
+      if (idemKey) await deleteSetting(env.DB, idemKey).catch(() => undefined);
+      return { ok: false, error: 'Live Funds pool is temporarily low. Please try again after restock.' };
+    }
+    // Otherwise another request grabbed candidate.id — loop retries cleanly with next unused code
   }
 
-  // Step 2: Atomically decrement Live Funds pool cleanly (e.g. ₹650 -> ₹640 on ₹10 payout)
-  const freshSettings = await getSettings(env.DB);
-  const nextFunds = Math.max(0, freshSettings.total_funds - gross);
-  await setSetting(env.DB, 'total_funds', String(nextFunds));
+  if (!claimedStock) {
+    if (idemKey) await deleteSetting(env.DB, idemKey).catch(() => undefined);
+    return { ok: false, error: 'Could not complete payout due to high traffic. Please retry.' };
+  }
 
+  const masked = maskRcCode(claimedStock.code);
   const withdrawal = await env.DB
-    .prepare('SELECT * FROM withdrawals WHERE tg_id = ? ORDER BY id DESC LIMIT 1')
-    .bind(tgId)
+    .prepare('SELECT * FROM withdrawals WHERE tg_id = ? AND created_at = ? ORDER BY id DESC LIMIT 1')
+    .bind(tgId, claimedAt)
     .first<WithdrawalRow>();
+
+  if (idemKey) {
+    await setSetting(env.DB, idemKey, `done:${withdrawal?.id ?? 0}`).catch(() => undefined);
+  }
+
+  const freshSettings = await getSettings(env.DB);
+  const nextFunds = freshSettings.total_funds;
 
   await logAudit(env.DB, 'withdrawal_instant_completed', tgId, {
     withdrawal_id: withdrawal?.id,
@@ -722,7 +841,7 @@ export async function processInstantStockWithdrawal(
           `Receipt: <code>#${withdrawal?.id ?? 0}</code>`,
           `Deducted: <b>INR ${gross}</b>` + (fee > 0 ? ` (Fee INR ${fee})` : ''),
           `Play Store RC Value: <b>INR ${net}</b>`,
-          `Code: <code>${escapeHtml(stock.code)}</code>`,
+          `Code: <code>${escapeHtml(claimedStock.code)}</code>`,
           `Ref: <code>${escapeHtml(masked)}</code>`,
         ],
         EMOJI_IDS.verifiedGreen,
@@ -766,6 +885,13 @@ export async function redeemGiftcode(
   const user = await getUser(env.DB, tgId);
   if (!user || user.is_banned) return { ok: false, error: 'Account unavailable' };
 
+  const settings = await getSettings(env.DB);
+  const adminBypass = await isAdminUser(env, tgId);
+  const verified = await isUserDeviceVerified(env.DB, user, settings, adminBypass);
+  if (!verified) {
+    return { ok: false, error: 'Complete one-time Device Verification first.' };
+  }
+
   const gift = await env.DB.prepare('SELECT * FROM giftcodes WHERE code = ?').bind(code).first<GiftcodeRow>();
   if (!gift || !gift.is_active) return { ok: false, error: 'Gift code is invalid or inactive' };
   const now = Date.now();
@@ -791,7 +917,7 @@ export async function redeemGiftcode(
       )
       .bind(code, now),
     env.DB
-      .prepare('INSERT INTO giftcode_claims (code, tg_id, claimed_at) SELECT ?, ?, ? WHERE changes() > 0')
+      .prepare('INSERT OR IGNORE INTO giftcode_claims (code, tg_id, claimed_at) SELECT ?, ?, ? WHERE changes() > 0')
       .bind(code, tgId, now),
     env.DB
       .prepare(
@@ -800,16 +926,21 @@ export async function redeemGiftcode(
              pending_penalty = MAX(0, pending_penalty - ?),
              total_earned = total_earned + ?,
              updated_at = ?
-         WHERE tg_id = ? AND EXISTS (SELECT 1 FROM giftcode_claims WHERE code = ? AND tg_id = ?)`,
+         WHERE tg_id = ? AND changes() = 1`,
       )
-      .bind(netAdded, settled, netAdded, now, tgId, code, tgId),
+      .bind(netAdded, settled, netAdded, now, tgId),
   ]);
 
-  if ((batchRes[0].meta.changes ?? 0) !== 1 || (batchRes[1].meta.changes ?? 0) !== 1) {
+  if ((batchRes[0].meta.changes ?? 0) !== 1 || (batchRes[1].meta.changes ?? 0) !== 1 || (batchRes[2].meta.changes ?? 0) !== 1) {
     return { ok: false, error: 'Gift code could not be redeemed (exhausted or already used)' };
   }
 
-  await logAudit(env.DB, 'giftcode_redeemed', tgId, { code, reward: gift.reward_amount, settled, netAdded });
+  await logAudit(env.DB, 'giftcode_redeemed', tgId, {
+    masked_code: maskRcCode(code),
+    reward: gift.reward_amount,
+    settled,
+    netAdded,
+  });
   const updated = await getUser(env.DB, tgId);
   return {
     ok: true,
@@ -831,7 +962,8 @@ export async function verifyAndBindDevice(
   const now = Date.now();
   const maskedId = maskDeviceHash(deviceHash);
 
-  if (!settings.device_verify_enabled) {
+  const adminBypass = await isAdminUser(env, tgId);
+  if (adminBypass || !settings.device_verify_enabled) {
     await env.DB.batch([
       env.DB
         .prepare('UPDATE users SET device_verified = 1, device_verified_at = ?, updated_at = ? WHERE tg_id = ?')
@@ -843,7 +975,7 @@ export async function verifyAndBindDevice(
         )
         .bind(`device_epoch:${tgId}`, String(settings.device_epoch), now),
     ]);
-    return { ok: true, status: 'bypassed', maskedId, epoch: settings.device_epoch };
+    return { ok: true, status: 'bypassed', maskedId: adminBypass ? 'ADMIN' : maskedId, epoch: settings.device_epoch };
   }
 
   // Flag suspicious emulator / clone / VPN heuristics cleanly with masked device ID
@@ -1592,7 +1724,7 @@ export async function performHardReset(env: Env, adminTgId: number): Promise<voi
     env.DB.prepare('DELETE FROM broadcast_jobs'),
     env.DB.prepare('DELETE FROM audit_logs'),
     env.DB.prepare('DELETE FROM users'),
-    env.DB.prepare("DELETE FROM settings WHERE key LIKE 'chat_state:%' OR key LIKE 'bonus_last:%' OR key LIKE 'device_epoch:%' OR key LIKE 'verify_msg_id:%'"),
+    env.DB.prepare("DELETE FROM settings WHERE key LIKE 'chat_state:%' OR key LIKE 'bonus_last:%' OR key LIKE 'onetime_verify_bonus:%' OR key LIKE 'onetime_ref_bonus:%' OR key LIKE 'idem_wd:%' OR key LIKE 'device_epoch:%' OR key LIKE 'verify_msg_id:%'"),
     env.DB
       .prepare(
         `INSERT INTO settings (key, value, updated_at) VALUES ('total_funds', '0', ?)
@@ -1701,7 +1833,7 @@ export async function runDeepSelfTest(env: Env): Promise<{ ok: boolean; checks: 
     checks.push({
       name: 'Dynamic Economy & Live Funds',
       ok: s.withdraw_amount > 0 && s.leave_window_hours > 0,
-      detail: `Signup INR ${s.signup_bonus} · Refer INR ${s.refer_bonus} · Bonus INR ${s.bonus_amount}/${s.bonus_cooldown_hours}h · Withdraw INR ${s.withdraw_amount} · Funds INR ${s.total_funds} · Leave ${s.leave_window_hours}h`,
+      detail: `One-Time Verify Bonus INR ${s.signup_bonus} · Refer INR ${s.refer_bonus} · Withdraw INR ${s.withdraw_amount} · Funds INR ${s.total_funds} · Leave ${s.leave_window_hours}h`,
       durationMs: Date.now() - t0,
     });
   } catch (err) {

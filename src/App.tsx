@@ -255,9 +255,11 @@ export function App() {
               ? 'Verification Service Unavailable'
               : status === 'invalid_init_data'
                 ? 'Session Verification Failed'
-                : status === 'banned'
-                  ? 'Account Suspended'
-                  : 'Verification Unavailable',
+                : status === 'rate_limited'
+                  ? 'Too Many Requests'
+                  : status === 'banned'
+                    ? 'Account Suspended'
+                    : 'Verification Unavailable',
         );
         setErrorMessage(
           res.data.error || `Please reopen this verification gate from ${BOT_HANDLE} in Telegram.`,
@@ -274,7 +276,7 @@ export function App() {
         return;
       }
 
-      if (res.data.already_verified) {
+      if (res.data.already_verified || res.data.admin_bypass) {
         setProgress(100);
         setView('already_verified');
         scheduleAutoClose();
@@ -319,7 +321,7 @@ export function App() {
             Device Shield
           </div>
           <h1 className="font-display text-2xl font-bold tracking-tight mt-1 brand-gradient-text">
-            CASH RC 2027
+            Cashredeem
           </h1>
           <p className="text-xs text-slate-500 mt-1">
             One-time security verification for {BOT_HANDLE}

@@ -9,10 +9,18 @@ dotenv.config();
 
 const PORT = Number(process.env.PORT || 3000);
 const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
-const BOT_HANDLE = '@cashrc2027app';
-const REFERRAL_BOT_USERNAME = 'cashrc2027app';
+const PRIMARY_ADMIN_ID = 8838351233;
+const APP_NAME = 'Cashredeem';
+const BOT_HANDLE = '@LCcodeapp';
+const REFERRAL_BOT_USERNAME = 'LCcodeapp';
 const DEFAULT_MINI_APP_URL = 'https://cashrc2027.ai.studio';
 const DEFAULT_WORKER_API_BASE = 'https://cash-rc-2027.rimpirimpi141.workers.dev';
+
+const ADMIN_IDS = new Set<number>([PRIMARY_ADMIN_ID]);
+for (const part of (process.env.ADMIN_IDS || '').split(',')) {
+  const n = Number(part.trim());
+  if (Number.isSafeInteger(n) && n > 0) ADMIN_IDS.add(n);
+}
 
 const MINI_APP_URL = (process.env.MINI_APP_URL || process.env.TMA_URL || DEFAULT_MINI_APP_URL)
   .trim()
@@ -117,7 +125,7 @@ function extractInitData(req: Request, bodyInitData?: string): string {
 function verifyTelegramInitDataLocal(
   initData: string,
   token: string,
-  maxAgeSeconds = 86400,
+  maxAgeSeconds = 3600,
 ): { ok: boolean; user?: { id: number; first_name?: string; username?: string }; error?: string } {
   if (!initData || !token) return { ok: false, error: 'Missing initData or BOT_TOKEN' };
   const params = new URLSearchParams(initData);
@@ -138,6 +146,9 @@ function verifyTelegramInitDataLocal(
     return { ok: false, error: 'Missing auth_date' };
   }
   const nowSec = Math.floor(Date.now() / 1000);
+  if (authDateRaw > nowSec + 60) {
+    return { ok: false, error: 'Invalid initData timestamp; reopen Mini App from Telegram' };
+  }
   if (maxAgeSeconds > 0 && nowSec - authDateRaw > maxAgeSeconds) {
     return { ok: false, error: 'initData expired; reopen Mini App from Telegram' };
   }
@@ -194,6 +205,8 @@ app.use(express.json({ limit: '256kb' }));
 
 const api = express.Router();
 
+const localRateMap = new Map<string, { count: number; resetAt: number }>();
+
 api.use((req: Request, res: Response, next: NextFunction) => {
   const origin = req.headers.origin;
   if (
@@ -210,9 +223,23 @@ api.use((req: Request, res: Response, next: NextFunction) => {
   }
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
   res.setHeader('Pragma', 'no-cache');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
   if (req.method === 'OPTIONS') {
     res.status(204).end();
     return;
+  }
+  const ip = String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown').split(',')[0].trim();
+  const now = Date.now();
+  const bucket = localRateMap.get(ip);
+  if (!bucket || bucket.resetAt <= now) {
+    localRateMap.set(ip, { count: 1, resetAt: now + 60_000 });
+  } else if (bucket.count >= 60) {
+    res.setHeader('Retry-After', String(Math.max(1, Math.ceil((bucket.resetAt - now) / 1000))));
+    res.status(429).json({ ok: false, status: 'rate_limited', error: 'Too many requests. Please slow down.' });
+    return;
+  } else {
+    bucket.count += 1;
   }
   next();
 });
@@ -277,10 +304,12 @@ api.post('/device/status', async (req: Request, res: Response) => {
       };
       fallbackUsers.set(user.tg_id, user);
     }
+    const isAdmin = ADMIN_IDS.has(verified.user.id);
     res.json({
       ok: true,
       channels_passed: true,
-      already_verified: user.device_verified && user.device_epoch === globalDeviceEpoch,
+      already_verified: isAdmin || (user.device_verified && user.device_epoch === globalDeviceEpoch),
+      admin_bypass: isAdmin,
       device_epoch: globalDeviceEpoch,
       bot_handle: BOT_HANDLE,
       bot_link: BOT_LINK,
@@ -329,6 +358,18 @@ api.post('/device/verify', async (req: Request, res: Response) => {
         bot_handle: BOT_HANDLE,
         bot_link: BOT_LINK,
         error: verified.error || 'Invalid Telegram authentication.',
+      });
+      return;
+    }
+
+    if (ADMIN_IDS.has(verified.user.id)) {
+      res.json({
+        ok: true,
+        status: 'bypassed',
+        admin_bypass: true,
+        device_epoch: globalDeviceEpoch,
+        bot_handle: BOT_HANDLE,
+        bot_link: BOT_LINK,
       });
       return;
     }
@@ -448,7 +489,7 @@ async function start() {
       else res.status(404).send('Build not found.');
     });
   }
-  app.listen(PORT, '0.0.0.0', () => console.log(`CASH RC 2027 Device Gate listening on port ${PORT}`));
+  app.listen(PORT, '0.0.0.0', () => console.log(`${APP_NAME} (${BOT_HANDLE}) Device Gate listening on port ${PORT}`));
 }
 
 start().catch((err) => {

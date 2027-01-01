@@ -1,8 +1,9 @@
+export const APP_NAME = 'Cashredeem';
 export const DEFAULT_MINI_APP_URL = 'https://cashrc2027.ai.studio';
 export const DEFAULT_WORKER_API_BASE = 'https://cash-rc-2027.rimpirimpi141.workers.dev';
 export const PRIMARY_ADMIN_ID = 8838351233;
-export const BOT_HANDLE = '@cashrc2027app';
-export const REFERRAL_BOT_USERNAME = 'cashrc2027app';
+export const BOT_HANDLE = '@LCcodeapp';
+export const REFERRAL_BOT_USERNAME = 'LCcodeapp';
 export const REFERRAL_LINK_BASE = `https://t.me/${REFERRAL_BOT_USERNAME}`;
 
 export interface Env {
@@ -47,7 +48,7 @@ export function getAllowedOrigins(env?: Pick<Env, 'MINI_APP_URL' | 'TMA_URL'>): 
 
 /**
  * Returns the canonical Telegram bot username used in t.me deep-links.
- * Strictly locked to "cashrc2027app" so stale overrides never break referral links.
+ * Strictly locked to "LCcodeapp" so stale overrides never break referral links.
  */
 export function getBotUsername(_env?: Pick<Env, 'BOT_USERNAME'>): string {
   return REFERRAL_BOT_USERNAME;

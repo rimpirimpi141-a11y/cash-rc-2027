@@ -2,18 +2,20 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { runInBackground, runWithWaitUntil } from './bg';
 import { unlockUserInBotAfterVerify } from './bot';
-import { maskDeviceHash, sha256Hex, verifyTelegramInitData } from './crypto';
+import { maskDeviceHash, redactSensitive, sha256Hex, verifyTelegramInitData } from './crypto';
 import {
   ensureRuntimeSanity,
   getOrCreateDeviceSalt,
   getSettings,
   getUser,
+  isAdminUser,
   isUserDeviceVerified,
   logNewUserJoined,
   upsertUserProfile,
   verifyAndBindDevice,
   verifyUserForceChannels,
 } from './db';
+import { checkRateLimit, getClientIp } from './ratelimit';
 import {
   BOT_HANDLE,
   getAllowedOrigins,
@@ -97,6 +99,13 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
     await next();
     c.header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
     c.header('Pragma', 'no-cache');
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Referrer-Policy', 'no-referrer');
+  });
+
+  api.onError((err, c) => {
+    console.error('[api] Unhandled error:', redactSensitive(err));
+    return c.json({ ok: false, error: 'Verification service temporarily unavailable.' }, 500);
   });
 
   api.get('/health', async (c) => {
@@ -118,6 +127,13 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
    * Does NOT credit money or expose wallet/stock/admin data.
    */
   api.post('/device/status', async (c) => {
+    const ip = getClientIp(c.req.raw.headers);
+    const rl = checkRateLimit(`dev_status:${ip}`, 25, 60_000);
+    if (!rl.allowed) {
+      c.header('Retry-After', String(rl.retryAfterSec));
+      return c.json({ ok: false, status: 'rate_limited', error: 'Too many status checks. Please retry shortly.' }, 429);
+    }
+
     const botLink = getBotDeepLink(c.env);
     const body = (await c.req.json().catch(() => ({}))) as { initData?: string };
     const initData = extractInitData(c, body.initData);
@@ -191,17 +207,32 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
       );
     }
 
+    const adminBypass = await isAdminUser(c.env, user.tg_id);
+    const settings = await getSettings(c.env.DB);
+    if (adminBypass) {
+      return c.json({
+        ok: true,
+        channels_passed: true,
+        already_verified: true,
+        admin_bypass: true,
+        device_epoch: settings.device_epoch,
+        bot_handle: BOT_HANDLE,
+        bot_link: botLink,
+        first_name: user.first_name || 'Admin',
+      });
+    }
+
     const botGate = await verifyUserForceChannels(c.env, user.tg_id, 'bot_start');
     const appGate = await verifyUserForceChannels(c.env, user.tg_id, 'app_open');
     const channelsPassed = botGate.passed && appGate.passed;
 
-    const settings = await getSettings(c.env.DB);
-    const alreadyVerified = await isUserDeviceVerified(c.env.DB, user, settings);
+    const alreadyVerified = await isUserDeviceVerified(c.env.DB, user, settings, false);
 
     return c.json({
       ok: true,
       channels_passed: channelsPassed,
       already_verified: alreadyVerified,
+      admin_bypass: false,
       device_epoch: settings.device_epoch,
       bot_handle: BOT_HANDLE,
       bot_link: botLink,
@@ -215,6 +246,13 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
    * and unlock the main bot menu while deleting the temporary Verify Device button.
    */
   api.post('/device/verify', async (c) => {
+    const ip = getClientIp(c.req.raw.headers);
+    const rl = checkRateLimit(`dev_verify:${ip}`, 15, 60_000);
+    if (!rl.allowed) {
+      c.header('Retry-After', String(rl.retryAfterSec));
+      return c.json({ ok: false, status: 'rate_limited', error: 'Too many verification attempts. Wait a minute and retry.' }, 429);
+    }
+
     const botLink = getBotDeepLink(c.env);
     const body = (await c.req.json().catch(() => ({}))) as { initData?: string } & DeviceSignals;
     const initData = extractInitData(c, body.initData);
@@ -260,12 +298,37 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
     }
 
     await ensureRuntimeSanity(c.env.DB);
-    const user = await getUser(c.env.DB, verified.user.id);
-    if (!user || user.is_banned) {
+    const isAdmin = await isAdminUser(c.env, verified.user.id);
+    let user = await getUser(c.env.DB, verified.user.id);
+    if (isAdmin && !user) {
+      const upserted = await upsertUserProfile(c.env.DB, {
+        tg_id: verified.user.id,
+        username: verified.user.username,
+        first_name: verified.user.first_name,
+      });
+      user = upserted.user;
+    }
+
+    if (!user || (!isAdmin && user.is_banned)) {
       return c.json(
         { ok: false, status: 'not_registered', bot_handle: BOT_HANDLE, bot_link: botLink, error: 'Start the bot with /start first.' },
         403,
       );
+    }
+
+    // Admin bypass: primary admin 8838351233 & DB admins are never locked out by device_bindings or heuristics
+    if (isAdmin) {
+      const settings = await getSettings(c.env.DB);
+      await verifyAndBindDevice(c.env, user.tg_id, 'admin-bypass', 'admin-bypass');
+      await unlockUserInBotAfterVerify(c.env, user.tg_id);
+      return c.json({
+        ok: true,
+        status: 'bypassed',
+        admin_bypass: true,
+        device_epoch: settings.device_epoch,
+        bot_handle: BOT_HANDLE,
+        bot_link: botLink,
+      });
     }
 
     const botGate = await verifyUserForceChannels(c.env, user.tg_id, 'bot_start');
@@ -316,7 +379,7 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
       );
     }
 
-    // Sync verification status directly to Telegram chat: deletes temp Verify button & unlocks bot menu
+    // Sync verification status directly to Telegram chat: deletes temp Verify button, credits one-time bonus & unlocks bot menu
     await unlockUserInBotAfterVerify(c.env, user.tg_id);
 
     return c.json({

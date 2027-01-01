@@ -1,18 +1,18 @@
 import { Bot, type Context } from 'grammy';
 import type { InlineKeyboardButton, KeyboardButton } from 'grammy/types';
 import { runInBackground } from './bg';
-import { isSafeExternalUrl } from './crypto';
+import { isSafeExternalUrl, redactSensitive } from './crypto';
 import {
   checkBotAdminInChannel,
-  claimDailyBonus,
+  claimOneTimeVerifyBonus,
   clearChatState,
   creditVerifiedSignupAndReferral,
   deleteSetting,
   getActiveChannels,
   getAllAdminIds,
-  getBonusStatus,
   getChannelsWithCounts,
   getChatState,
+  getOneTimeBonusStatus,
   getRawSetting,
   getRcStockSummary,
   getSettings,
@@ -47,7 +47,9 @@ import {
   tgEmoji,
   tgQuoteLog,
 } from './emojis';
+import { checkRateLimit } from './ratelimit';
 import {
+  APP_NAME,
   BOT_HANDLE,
   PRIMARY_ADMIN_ID,
   getMiniAppUrl,
@@ -100,7 +102,7 @@ function stripMarkupStyles(markup: unknown): unknown {
   return clone;
 }
 
-// Bot-first Main Menu: NO permanent "Open App" button! Replaced with "Live Funds".
+// Bot-first Main Menu: 6 user buttons + 7th "Admin Panel" button ONLY for admins (8838351233 + DB admins).
 export function mainReplyMarkup(isAdmin: boolean) {
   const keyboard: StyledKeyboardButton[][] = [
     [
@@ -108,7 +110,7 @@ export function mainReplyMarkup(isAdmin: boolean) {
       replyBtn('Withdraw', 'success', EMOJI_IDS.playStorePrimary),
     ],
     [
-      replyBtn('Refer', 'primary', EMOJI_IDS.referLinkBadge),
+      replyBtn('Link Refer', 'primary', EMOJI_IDS.referLinkBadge),
       replyBtn('Gift Code', 'primary', EMOJI_IDS.gift),
     ],
     [
@@ -163,7 +165,7 @@ function adminHomeInlineMarkup(unusedStock: number) {
       inlineCbBtn('Detailed Stats', 'adm_stats', 'primary', EMOJI_IDS.hundred),
     ],
     [
-      inlineCbBtn('Users & Ban', 'adm_users:0', 'primary', EMOJI_IDS.referLinkBadge),
+      inlineCbBtn('Link Users & Ban', 'adm_users:0', 'primary', EMOJI_IDS.referLinkBadge),
       inlineCbBtn('Manage Admin', 'adm_admins', 'danger', EMOJI_IDS.verifiedBadge),
     ],
     [
@@ -243,7 +245,7 @@ export async function unlockUserInBotAfterVerify(env: Env, tgId: number): Promis
     `${tgBanner()} <b>Device Verified — Access Unlocked</b>\n` +
     `<blockquote>` +
     `Member: <b>${escapeHtml(user.first_name || 'Member')}</b>\n` +
-    (credited.signupCredited ? `Signup Bonus Credited: <b>INR ${settings.signup_bonus}</b>\n` : '') +
+    (credited.signupCredited ? `One-Time Bonus Credited: <b>INR ${settings.signup_bonus}</b>\n` : '') +
     `Vault Balance: <b>INR ${user.balance}</b>\n` +
     `Live Funds Pool: <b>INR ${settings.total_funds}</b>\n` +
     `Referrals: <b>${user.refer_count}</b>` +
@@ -283,6 +285,21 @@ export async function unlockUserInBotAfterVerify(env: Env, tgId: number): Promis
 
 export function createBot(env: Env): Bot {
   const bot = new Bot(env.BOT_TOKEN);
+
+  // Per-user update throttle prevents spam bursts from draining D1 writes (never throttles channel system events)
+  bot.use(async (ctx, next) => {
+    const uid = ctx.from?.id;
+    if (uid && (ctx.message || ctx.callbackQuery)) {
+      const rl = checkRateLimit(`bot_u:${uid}`, 45, 60_000);
+      if (!rl.allowed) {
+        if (ctx.callbackQuery) {
+          await ctx.answerCallbackQuery({ text: 'Slow down a moment.', show_alert: false }).catch(() => undefined);
+        }
+        return;
+      }
+    }
+    return next();
+  });
 
   // Resilient API transformer: falls back cleanly if Telegram rejects HTML entities or Bot API 9.4 button styles
   bot.api.config.use(async (prev, method, payload, signal) => {
@@ -338,22 +355,19 @@ export function createBot(env: Env): Bot {
         ...(replyMarkup ? { reply_markup: replyMarkup as NonNullable<Parameters<typeof ctx.reply>[1]>['reply_markup'] } : {}),
       });
     } catch (err1) {
-      const msg1 = err1 instanceof Error ? err1.message : String(err1);
-      console.warn(`[bot] replyGuaranteed tier-1 failed user_id=${tgId} step=${step} error=${msg1}`);
-      const plain = stripTelegramHtml(html) || 'CASH RC 2027 — Please tap /start to continue.';
+      console.warn(`[bot] replyGuaranteed tier-1 failed user_id=${tgId} step=${step} error=${redactSensitive(err1)}`);
+      const plain = stripTelegramHtml(html) || `${APP_NAME} — Please tap /start to continue.`;
       const cleanMarkup = replyMarkup ? stripMarkupStyles(replyMarkup) : undefined;
       try {
         return await ctx.reply(plain, {
           ...(cleanMarkup ? { reply_markup: cleanMarkup as NonNullable<Parameters<typeof ctx.reply>[1]>['reply_markup'] } : {}),
         });
       } catch (err2) {
-        const msg2 = err2 instanceof Error ? err2.message : String(err2);
-        console.warn(`[bot] replyGuaranteed tier-2 failed user_id=${tgId} step=${step} error=${msg2}`);
+        console.warn(`[bot] replyGuaranteed tier-2 failed user_id=${tgId} step=${step} error=${redactSensitive(err2)}`);
         try {
           return await ctx.reply(plain);
         } catch (err3) {
-          const msg3 = err3 instanceof Error ? err3.message : String(err3);
-          console.error(`[bot] replyGuaranteed FAILED user_id=${tgId} step=${step} error=${msg3}`);
+          console.error(`[bot] replyGuaranteed FAILED user_id=${tgId} step=${step} error=${redactSensitive(err3)}`);
           return undefined;
         }
       }
@@ -502,14 +516,18 @@ export function createBot(env: Env): Bot {
   }
 
   // Strict live gate on every routine button: Force Channels -> Device Shield Epoch -> Allow
+  // Admins (8838351233 + DB admins) always bypass Device Shield so panel access is never locked out.
   async function requireFullGate(ctx: Context, tgId: number): Promise<boolean> {
     const user = await getUser(env.DB, tgId);
-    if (!user || user.is_banned) {
+    const isAdmin = await isAdminUser(env, tgId);
+    if (!user || (!isAdmin && user.is_banned)) {
       await ctx.reply(`${tgEmoji(EMOJI_IDS.errorCross)} Account unavailable. Tap /start to register.`, {
         parse_mode: 'HTML',
       });
       return false;
     }
+
+    if (isAdmin) return true;
 
     const gate = await verifyUserForceChannels(env, tgId, 'bot_start');
     const actionableMissing = gate.missing.filter((c) => isSafeExternalUrl(c.invite_link));
@@ -529,7 +547,7 @@ export function createBot(env: Env): Bot {
     }
 
     const settings = await getSettings(env.DB);
-    const verified = await isUserDeviceVerified(env.DB, user, settings);
+    const verified = await isUserDeviceVerified(env.DB, user, settings, false);
     if (!verified) {
       await promptTemporaryDeviceGate(ctx, tgId);
       return false;
@@ -687,15 +705,15 @@ export function createBot(env: Env): Bot {
               return tgId === PRIMARY_ADMIN_ID;
             })();
 
-      // Stage 1: Force Channels (compact 2-per-row buttons — ONLY show when actionable URL buttons exist)
+      // Stage 1: Force Channels (compact 2-per-row buttons — admins bypass so panel access is never locked out)
       const actionableMissing = gate.missing.filter((ch) => isSafeExternalUrl(ch.invite_link));
-      if (!gate.passed && actionableMissing.length > 0) {
+      if (!isAdmin && !gate.passed && actionableMissing.length > 0) {
         currentStep = 'reply_force_channels';
         await replyGuaranteed(
           ctx,
           tgId,
           'reply_force_channels',
-          `${tgBanner()} <b>CASH RC 2027</b>\n\n` +
+          `${tgBanner()} <b>${APP_NAME}</b>\n\n` +
             tgQuoteLog(
               'COMPLETE MEMBERSHIP',
               ['Join all required channels below (join requests count too), then tap <b>Verify Channels</b>.'],
@@ -706,14 +724,16 @@ export function createBot(env: Env): Bot {
         return;
       }
 
-      // Stage 2: One-Time Device Shield Gate
+      // Stage 2: One-Time Device Shield Gate (primary admin 8838351233 + DB admins always bypass)
       currentStep = 'device_check';
-      let verified = false;
-      try {
-        verified = await isUserDeviceVerified(env.DB, user, settings);
-      } catch (err) {
-        console.error(`[start] user_id=${tgId} step=device_check error=${err instanceof Error ? err.message : String(err)}`);
-        verified = !settings.device_verify_enabled || Boolean(user.device_verified);
+      let verified = isAdmin;
+      if (!verified) {
+        try {
+          verified = await isUserDeviceVerified(env.DB, user, settings, isAdmin);
+        } catch (err) {
+          console.error(`[start] user_id=${tgId} step=device_check error=${redactSensitive(err)}`);
+          verified = !settings.device_verify_enabled || Boolean(user.device_verified);
+        }
       }
 
       if (!verified) {
@@ -722,7 +742,7 @@ export function createBot(env: Env): Bot {
         return;
       }
 
-      // Stage 3: Both checks passed -> credit once & unlock Main Bot menu
+      // Stage 3: Both checks passed -> credit one-time bonus once & unlock Main Bot menu
       currentStep = 'credit_verified';
       let signupCredited = false;
       let displayUser = user;
@@ -733,7 +753,7 @@ export function createBot(env: Env): Bot {
           displayUser = (await getUser(env.DB, tgId)) || user;
         }
       } catch (err) {
-        console.error(`[start] user_id=${tgId} step=credit_verified error=${err instanceof Error ? err.message : String(err)}`);
+        console.error(`[start] user_id=${tgId} step=credit_verified error=${redactSensitive(err)}`);
       }
 
       currentStep = 'reply_main_menu';
@@ -741,25 +761,24 @@ export function createBot(env: Env): Bot {
         ctx,
         tgId,
         'reply_main_menu',
-        `${tgBanner()} <b>Welcome to CASH RC 2027</b>\n` +
+        `${tgBanner()} <b>Welcome to ${APP_NAME}</b>\n` +
           `<blockquote>` +
           `Member: <b>${escapeHtml(from.first_name || 'Member')}</b>\n` +
           `Vault Balance: <b>INR ${displayUser.balance}</b>\n` +
           `Live Funds Pool: <b>INR ${settings.total_funds}</b>\n` +
           `Referrals: <b>${displayUser.refer_count}</b>` +
-          (signupCredited ? `\nSignup Bonus Credited: <b>INR ${settings.signup_bonus}</b>` : '') +
+          (signupCredited ? `\nOne-Time Bonus Credited: <b>INR ${settings.signup_bonus}</b>` : '') +
           `</blockquote>\n` +
           `${tgEmoji(EMOJI_IDS.tap)} Use the buttons below to navigate ${BOT_HANDLE}.`,
         mainReplyMarkup(isAdmin),
       );
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.error(`[start] user_id=${tgId} step=${currentStep} error=${message}`);
+      console.error(`[start] user_id=${tgId} step=${currentStep} error=${redactSensitive(err)}`);
       await replyGuaranteed(
         ctx,
         tgId,
         'start_fallback',
-        `Welcome to CASH RC 2027 (${BOT_HANDLE}). Tap /start again to refresh your menu.`,
+        `Welcome to ${APP_NAME} (${BOT_HANDLE}). Tap /start again to refresh your menu.`,
         mainReplyMarkup(tgId === PRIMARY_ADMIN_ID),
       );
     }
@@ -795,12 +814,12 @@ export function createBot(env: Env): Bot {
       const settings = settingsRes.status === 'fulfilled' ? settingsRes.value : FALLBACK_SETTINGS;
       const isAdmin = adminRes.status === 'fulfilled' ? adminRes.value : tgId === PRIMARY_ADMIN_ID;
 
-      let verified = false;
-      if (user) {
+      let verified = isAdmin;
+      if (!verified && user) {
         try {
-          verified = await isUserDeviceVerified(env.DB, user, settings);
+          verified = await isUserDeviceVerified(env.DB, user, settings, isAdmin);
         } catch (err) {
-          console.error(`[verify_bot_start] user_id=${tgId} step=device_check error=${err instanceof Error ? err.message : String(err)}`);
+          console.error(`[verify_bot_start] user_id=${tgId} step=device_check error=${redactSensitive(err)}`);
         }
       }
 
@@ -910,7 +929,8 @@ export function createBot(env: Env): Bot {
       await ctx.answerCallbackQuery({ text: 'Complete verification first', show_alert: true });
       return;
     }
-    const res = await processInstantStockWithdrawal(env, tgId, { sendBotReceipt: false });
+    const idemKey = `cb:${ctx.callbackQuery.message?.message_id ?? 0}:${ctx.callbackQuery.id.slice(0, 16)}`;
+    const res = await processInstantStockWithdrawal(env, tgId, { sendBotReceipt: false, idempotencyKey: idemKey });
     if (!res.ok || !res.withdrawal) {
       await ctx.answerCallbackQuery({ text: res.error || 'Payout unavailable', show_alert: true });
       return;
@@ -948,14 +968,14 @@ export function createBot(env: Env): Bot {
     );
   });
 
-  bot.hears(/Refer$/i, async (ctx) => {
+  bot.hears(/(?:Link )?Refer$/i, async (ctx) => {
     const tgId = ctx.from!.id;
     await clearChatState(env.DB, tgId);
     if (!(await requireFullGate(ctx, tgId))) return;
     const user = (await getUser(env.DB, tgId))!;
     const settings = await getSettings(env.DB);
     const refLink = getReferralLink(tgId, env);
-    const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${encodeURIComponent('Join CASH RC 2027 and earn rewards!')}`;
+    const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${encodeURIComponent(`Join ${APP_NAME} (${BOT_HANDLE}) and earn rewards!`)}`;
 
     await ctx.reply(
       tgQuoteLog(
@@ -993,20 +1013,19 @@ export function createBot(env: Env): Bot {
     await clearChatState(env.DB, tgId);
     if (!(await requireFullGate(ctx, tgId))) return;
     const settings = await getSettings(env.DB);
-    const status = await getBonusStatus(env, tgId);
+    const status = await getOneTimeBonusStatus(env, tgId);
 
     const kb: StyledInlineButton[][] = [];
-    if (status.canClaim) {
-      kb.push([inlineCbBtn(`Claim INR ${status.amount} Daily Bonus`, 'usr_bonus_claim', 'success', EMOJI_IDS.bolt)]);
+    if (!status.claimed && status.deviceVerified) {
+      kb.push([inlineCbBtn(`Claim One-Time INR ${status.amount} Bonus`, 'usr_bonus_claim', 'success', EMOJI_IDS.bolt)]);
     }
 
     await ctx.reply(
       tgQuoteLog(
         'BONUS & RULES',
         [
-          `Daily Bonus: <b>INR ${status.amount}</b> every <b>${status.cooldownHours}h</b> (${status.canClaim ? 'Ready!' : 'On cooldown'})`,
-          `Signup Bonus: <b>INR ${settings.signup_bonus}</b> (once after verification)`,
-          `Referral Bonus: <b>INR ${settings.refer_bonus}</b> per verified join`,
+          `One-Time Verify Bonus: <b>INR ${status.amount}</b> (${status.claimed ? 'Already Claimed' : status.deviceVerified ? 'Ready to Claim!' : 'Unlocks after Device Verification'})`,
+          `Referral Bonus: <b>INR ${settings.refer_bonus}</b> per verified join (credited once)`,
           `Min Withdrawal: <b>INR ${Math.max(settings.min_withdraw, settings.withdraw_amount)}</b> (Instant code)`,
           `Leave Penalty: <b>INR ${settings.leave_penalty}</b> if leaving within <b>${settings.leave_window_hours}h</b>`,
         ],
@@ -1024,18 +1043,17 @@ export function createBot(env: Env): Bot {
       await ctx.answerCallbackQuery({ text: 'Complete verification first', show_alert: true });
       return;
     }
-    const res = await claimDailyBonus(env, ctx.from.id);
+    const res = await claimOneTimeVerifyBonus(env, ctx.from.id);
     if (!res.ok) {
-      await ctx.answerCallbackQuery({ text: res.error || 'Bonus unavailable', show_alert: true });
+      await ctx.answerCallbackQuery({ text: res.error || 'Bonus already claimed', show_alert: true });
       return;
     }
     await ctx.answerCallbackQuery({ text: `Claimed INR ${res.reward}!` });
     await ctx.editMessageText(
       tgQuoteLog(
-        'BONUS CLAIMED',
+        'ONE-TIME BONUS CLAIMED',
         [
           `Credited: <b>INR ${res.reward}</b>`,
-          ...(res.penaltySettled ? [`Penalty Settled: <b>INR ${res.penaltySettled}</b>`] : []),
           `New Balance: <b>INR ${res.newBalance}</b>`,
         ],
         EMOJI_IDS.verifiedGreen,
@@ -1317,7 +1335,7 @@ export function createBot(env: Env): Bot {
 
     await ctx.answerCallbackQuery();
     await ctx.editMessageText(
-      tgQuoteLog('USERS & BAN', ['Tap a user button to toggle Ban/Unban, or lookup by TG ID.'], EMOJI_IDS.referLinkBadge),
+      tgQuoteLog('LINK USERS & BAN', ['Tap a user button to toggle Ban/Unban, or lookup by TG ID.'], EMOJI_IDS.referLinkBadge),
       { parse_mode: 'HTML', reply_markup: { inline_keyboard: kb } },
     );
   });
@@ -1614,8 +1632,7 @@ export function createBot(env: Env): Bot {
         [
           `Live Funds Pool: <b>INR ${s.total_funds}</b>`,
           `Withdraw: <b>INR ${s.withdraw_amount}</b> (Min INR ${s.min_withdraw}, Fee INR ${s.withdraw_fee}, Net RC INR ${s.net_rc_value})`,
-          `Bonus: <b>INR ${s.bonus_amount}</b> every <b>${s.bonus_cooldown_hours}h</b>`,
-          `Signup: <b>INR ${s.signup_bonus}</b> · Refer: <b>INR ${s.refer_bonus}</b>`,
+          `One-Time Verify Bonus: <b>INR ${s.signup_bonus}</b> · Refer: <b>INR ${s.refer_bonus}</b>`,
           `Leave Penalty: <b>INR ${s.leave_penalty}</b> within <b>${s.leave_window_hours}h</b>`,
           `Maintenance: <b>${s.maintenance_mode ? 'ON' : 'OFF'}</b>`,
         ],
@@ -1630,12 +1647,8 @@ export function createBot(env: Env): Bot {
               inlineCbBtn('Withdraw Amt', 'adm_set_rule:withdraw_amount', 'primary', EMOJI_IDS.playStorePrimary),
             ],
             [
-              inlineCbBtn('Bonus Amt', 'adm_set_rule:bonus_amount', 'primary', EMOJI_IDS.bolt),
-              inlineCbBtn('Bonus Hours', 'adm_set_rule:bonus_cooldown_hours', 'primary', EMOJI_IDS.bell),
-            ],
-            [
+              inlineCbBtn('Verify Bonus', 'adm_set_rule:signup_bonus', 'primary', EMOJI_IDS.gift),
               inlineCbBtn('Refer Reward', 'adm_set_rule:refer_bonus', 'primary', EMOJI_IDS.referLinkBadge),
-              inlineCbBtn('Signup Bonus', 'adm_set_rule:signup_bonus', 'primary', EMOJI_IDS.gift),
             ],
             [
               inlineCbBtn('Leave Penalty', 'adm_set_rule:leave_penalty', 'danger', EMOJI_IDS.warningTriangle),
@@ -1656,9 +1669,19 @@ export function createBot(env: Env): Bot {
     );
   });
 
+  const ALLOWED_RULE_KEYS = new Set([
+    'total_funds',
+    'withdraw_amount',
+    'signup_bonus',
+    'refer_bonus',
+    'leave_penalty',
+    'leave_window_hours',
+  ]);
+
   bot.callbackQuery(/^adm_set_rule:([a-z_]+)$/, async (ctx) => {
     if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
     const key = ctx.match[1];
+    if (!ALLOWED_RULE_KEYS.has(key)) return ctx.answerCallbackQuery({ text: 'Invalid rule key', show_alert: true });
     await setChatState(env.DB, ctx.from.id, { action: 'adm_edit_rule', data: { key } });
     await ctx.answerCallbackQuery();
     await ctx.reply(
@@ -1939,12 +1962,16 @@ export function createBot(env: Env): Bot {
       await resetSingleUserDevice(env, targetId, tgId);
       await ctx.reply(`Device reset for <code>${targetId}</code>. They must re-verify on next /start.`, { parse_mode: 'HTML' });
     } else if (state.action === 'adm_edit_rule' && typeof state.data?.key === 'string') {
+      const key = state.data.key;
+      if (!ALLOWED_RULE_KEYS.has(key)) {
+        await ctx.reply('Invalid rule setting.');
+        return;
+      }
       const num = Number(text);
       if (!Number.isFinite(num) || num < 0) {
         await ctx.reply('Send a valid non-negative number.');
         return;
       }
-      const key = state.data.key;
       const val = String(Math.floor(num));
       await setSetting(env.DB, key, val);
       if (key === 'withdraw_amount') {

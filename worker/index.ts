@@ -3,16 +3,17 @@ import { Hono } from 'hono';
 import { createApiRouter } from './api';
 import { runWithWaitUntil } from './bg';
 import { createBot, removePersistentMenuButton } from './bot';
+import { redactSensitive, timingSafeEqualText } from './crypto';
 import { checkBotAdminInChannel, processBroadcastQueueTick } from './db';
-import { BOT_HANDLE, getBotDeepLink, getBotUsername, getMiniAppUrl, type Env, type ForceChannelRow } from './types';
+import { checkRateLimit, getClientIp } from './ratelimit';
+import { APP_NAME, BOT_HANDLE, getBotDeepLink, getBotUsername, getMiniAppUrl, type Env, type ForceChannelRow } from './types';
 
 const app = new Hono<{ Bindings: Env }>();
 
 function buildWebhookHandler(env: Env) {
   const bot = createBot(env);
   bot.catch((err) => {
-    const message = err.error instanceof Error ? err.error.message : String(err.error);
-    console.error(`[bot] Unhandled update error (update_id=${err.ctx.update.update_id}):`, message);
+    console.error(`[bot] Unhandled update error (update_id=${err.ctx.update.update_id}):`, redactSensitive(err.error));
   });
   return webhookCallback(bot, 'hono', {
     onTimeout: 'return',
@@ -38,12 +39,18 @@ function checkRequiredBindings(env: Env): { ok: true } | { ok: false; missing: s
   return missing.length === 0 ? { ok: true } : { ok: false, missing };
 }
 
-// Mount strictly Device-Verification-Only REST API (guards against missing DB binding cleanly)
+// Mount strictly Device-Verification-Only REST API (rate-limited + guards against missing DB binding cleanly)
 app.use('/api/*', async (c, next) => {
+  const ip = getClientIp(c.req.raw.headers);
+  const rl = checkRateLimit(`api:${ip}`, 60, 60_000);
+  if (!rl.allowed) {
+    c.header('Retry-After', String(rl.retryAfterSec));
+    return c.json({ ok: false, status: 'rate_limited', error: 'Too many requests. Please slow down.' }, 429);
+  }
   if (!c.env.DB) {
-    console.error('[api] Missing D1 binding: DB (cash_rc_2027_db)');
+    console.error('[api] Missing required database binding');
     return c.json(
-      { ok: false, error: 'Database binding DB is missing. Attach cash_rc_2027_db in Cloudflare Workers settings.' },
+      { ok: false, error: 'Verification service database is temporarily unavailable.' },
       503,
     );
   }
@@ -82,13 +89,20 @@ app.get('/webhook', (c) => {
 
 // Telegram Bot Webhook endpoint (simple mode: WEBHOOK_SECRET is completely optional)
 app.post('/webhook', async (c) => {
+  const ip = getClientIp(c.req.raw.headers);
+  const rl = checkRateLimit(`wh:${ip}`, 300, 60_000);
+  if (!rl.allowed) {
+    c.header('Retry-After', String(rl.retryAfterSec));
+    return c.json({ ok: false, error: 'Rate limited' }, 429);
+  }
+
   const check = checkRequiredBindings(c.env);
   if (!check.ok) {
     console.error('[webhook] Missing required bindings:', check.missing.join(', '));
     return c.json(
       {
         ok: false,
-        error: `Missing required binding(s): ${check.missing.join(', ')}. Configure them in Cloudflare Dashboard.`,
+        error: 'Webhook service is not fully configured.',
       },
       503,
     );
@@ -98,8 +112,8 @@ app.post('/webhook', async (c) => {
   const configuredSecret = (c.env.WEBHOOK_SECRET || '').trim();
   if (configuredSecret.length > 0) {
     const headerSecret = (c.req.header('X-Telegram-Bot-Api-Secret-Token') || '').trim();
-    if (headerSecret !== configuredSecret) {
-      return c.json({ ok: false, error: 'Invalid webhook secret token' }, 401);
+    if (!timingSafeEqualText(headerSecret, configuredSecret)) {
+      return c.json({ ok: false, error: 'Unauthorized webhook request' }, 401);
     }
   }
 
@@ -116,9 +130,8 @@ app.post('/webhook', async (c) => {
     }
     return await runWithWaitUntil(waitUntil, () => handler(c));
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error('[webhook] Update handling error:', message);
-    return c.json({ ok: false, error: message }, 200);
+    console.error('[webhook] Update handling error:', redactSensitive(err));
+    return c.json({ ok: false, error: 'Update handling error' }, 200);
   }
 });
 
@@ -127,7 +140,7 @@ app.all('*', async (c) => {
   if (c.env.ASSETS) {
     return c.env.ASSETS.fetch(c.req.raw);
   }
-  return c.text('CASH RC 2027 Worker Online.', 200);
+  return c.text(`${APP_NAME} (${BOT_HANDLE}) Worker Online.`, 200);
 });
 
 export default {
@@ -161,8 +174,7 @@ export default {
             }
           }
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          console.error('[cron] Scheduled task error:', message);
+          console.error('[cron] Scheduled task error:', redactSensitive(err));
         }
       })(),
     );

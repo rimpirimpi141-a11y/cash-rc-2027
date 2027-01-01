@@ -21,9 +21,17 @@ not_found_handling = "single-page-application"
 # Configure BOT_TOKEN and WEBHOOK_SECRET in Cloudflare Dashboard -> Settings -> Variables and Secrets.
 [vars]
 ADMIN_IDS = "8838351233"
-BOT_USERNAME = "cashrc2027app"
+BOT_USERNAME = "LCcodeapp"
 MINI_APP_URL = "https://cashrc2027.ai.studio"
 TMA_URL = "https://cashrc2027.ai.studio"
+
+# Persistent Cloudflare Workers Logs (preserved across GitHub auto-deploys)
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+invocation_logs = true
 
 # Cloudflare Cron Trigger:
 # Processes queued broadcast jobs (~25 msg/sec with 429 retry_after handling)

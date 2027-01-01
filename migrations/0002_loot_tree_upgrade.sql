@@ -1,4 +1,4 @@
--- CASH RC 2027 — Idempotent Upgrade Migration (Instant Stock + Live Sync)
+-- Cashredeem (@LCcodeapp) — Idempotent Upgrade Migration (Instant Stock + Live Sync)
 -- Paste into Cloudflare D1 Console on existing databases created from 0001_init.sql.
 -- Safe to run multiple times; preserves existing schema and settings.
 

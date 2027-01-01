@@ -1,4 +1,4 @@
--- CASH RC 2027 — Cloudflare D1 Schema (SQLite)
+-- Cashredeem (@LCcodeapp) — Cloudflare D1 Schema (SQLite)
 -- Zero-Terminal Setup: Copy and paste into Cloudflare D1 Console (cash_rc_2027_db -> Console).
 -- Organized into two clean blocks:
 --   BLOCK 1: Tables + Indexes (run first)

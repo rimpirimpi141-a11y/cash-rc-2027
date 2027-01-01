@@ -1,4 +1,4 @@
-// Centralized Telegram custom emoji IDs for CASH RC 2027.
+// Centralized Telegram custom emoji IDs for Cashredeem (@LCcodeapp).
 // Every <tg-emoji emoji-id="ID">...</tg-emoji> uses a valid single Unicode emoji fallback
 // (non-emoji text triggers Telegram 400 ENTITY_TEXT_INVALID).
 

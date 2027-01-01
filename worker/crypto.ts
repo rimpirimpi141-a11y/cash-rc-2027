@@ -36,6 +36,29 @@ function timingSafeEqualHex(a: string, b: string): boolean {
   return diff === 0;
 }
 
+export function timingSafeEqualText(a: string, b: string): boolean {
+  const bytesA = encoder.encode(a);
+  const bytesB = encoder.encode(b);
+  const len = Math.max(bytesA.length, bytesB.length);
+  let diff = bytesA.length ^ bytesB.length;
+  for (let i = 0; i < len; i++) {
+    diff |= (bytesA[i] ?? 0) ^ (bytesB[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+/**
+ * Redacts bot tokens, raw SHA-256 hex hashes, and voucher-like codes from logs and error strings.
+ */
+export function redactSensitive(input: unknown): string {
+  const raw = input instanceof Error ? input.message : String(input ?? '');
+  return raw
+    .replace(/bot\d{5,}:[A-Za-z0-9_-]{20,}/g, 'bot[REDACTED]')
+    .replace(/\b\d{5,}:[A-Za-z0-9_-]{25,}\b/g, '[TOKEN_REDACTED]')
+    .replace(/\b[a-fA-F0-9]{64}\b/g, (h) => `***${h.slice(-6)}`)
+    .replace(/\b[A-Z0-9]{4}(?:-[A-Z0-9]{4}){2,}\b/g, (code) => `***${code.slice(-4)}`);
+}
+
 async function hmacSha256(keyBytes: BufferSource, data: string): Promise<ArrayBuffer> {
   const key = await crypto.subtle.importKey(
     'raw',
@@ -60,7 +83,7 @@ export async function sha256Hex(input: string): Promise<string> {
 export async function verifyTelegramInitData(
   initData: string,
   botToken: string,
-  maxAgeSeconds = 86400,
+  maxAgeSeconds = 3600,
 ): Promise<VerifiedInitData> {
   if (!initData || typeof initData !== 'string') {
     return { ok: false, error: 'Missing initData' };
@@ -99,6 +122,9 @@ export async function verifyTelegramInitData(
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
+  if (authDateRaw > nowSec + 60) {
+    return { ok: false, error: 'Invalid initData timestamp; reopen Mini App from Telegram' };
+  }
   if (maxAgeSeconds > 0 && nowSec - authDateRaw > maxAgeSeconds) {
     return { ok: false, error: 'initData expired; reopen Mini App from Telegram' };
   }

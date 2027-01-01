@@ -13,6 +13,7 @@ export interface DeviceGateStatus {
   status?: 'missing_init_data' | 'missing_bot_token' | 'invalid_init_data' | 'banned' | string;
   channels_passed?: boolean;
   already_verified?: boolean;
+  admin_bypass?: boolean;
   device_epoch?: number;
   bot_handle?: string;
   bot_link?: string;
@@ -24,13 +25,16 @@ export interface DeviceVerifyResponse {
   ok: boolean;
   status?:
     | 'verified'
+    | 'bypassed'
     | 'duplicate'
     | 'flagged'
     | 'channels_missing'
     | 'missing_init_data'
     | 'missing_bot_token'
     | 'invalid_init_data'
+    | 'rate_limited'
     | string;
+  admin_bypass?: boolean;
   masked_device?: string;
   device_epoch?: number;
   bot_handle?: string;

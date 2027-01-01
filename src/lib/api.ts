@@ -1,7 +1,8 @@
 import type { DeviceSignals } from '../types';
 
-export const BOT_HANDLE = '@cashrc2027app';
-export const REFERRAL_BOT_USERNAME = 'cashrc2027app';
+export const APP_NAME = 'Cashredeem';
+export const BOT_HANDLE = '@LCcodeapp';
+export const REFERRAL_BOT_USERNAME = 'LCcodeapp';
 export const BOT_LINK = `https://t.me/${REFERRAL_BOT_USERNAME}`;
 
 export function getReferralLink(tgId: number): string {
