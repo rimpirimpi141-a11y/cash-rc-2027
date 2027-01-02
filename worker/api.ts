@@ -5,6 +5,7 @@ import { unlockUserInBotAfterVerify } from './bot';
 import { maskDeviceHash, redactSensitive, sha256Hex, verifyTelegramInitData } from './crypto';
 import {
   ensureRuntimeSanity,
+  getForceChannelDiagnostics,
   getOrCreateDeviceSalt,
   getSettings,
   getUser,
@@ -390,6 +391,43 @@ export function createApiRouter(): Hono<{ Bindings: Env }> {
       bot_handle: BOT_HANDLE,
       bot_link: botLink,
     });
+  });
+
+  // Strictly server-authenticated admin-only gate diagnostic (HMAC-SHA256 initData + isAdminUser)
+  api.post('/admin/debug-gate', async (c) => {
+    const ip = getClientIp(c.req.raw.headers);
+    const rl = checkRateLimit(`adm_dbg:${ip}`, 15, 60_000);
+    if (!rl.allowed) {
+      c.header('Retry-After', String(rl.retryAfterSec));
+      return c.json({ ok: false, error: 'Too many diagnostic requests.' }, 429);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as { initData?: string; target_user_id?: number };
+    const initData = extractInitData(c, body.initData);
+    if (!initData) {
+      return c.json({ ok: false, error: 'Missing Telegram initData.' }, 401);
+    }
+    if (!c.env.BOT_TOKEN || !c.env.BOT_TOKEN.trim()) {
+      return c.json({ ok: false, error: 'Missing BOT_TOKEN.' }, 503);
+    }
+
+    const verified = await verifyTelegramInitData(initData, c.env.BOT_TOKEN);
+    if (!verified.ok || !verified.user) {
+      return c.json({ ok: false, error: 'Invalid Telegram initData signature.' }, 401);
+    }
+
+    const adminOk = await isAdminUser(c.env, verified.user.id);
+    if (!adminOk) {
+      return c.json({ ok: false, error: 'Admin access required.' }, 403);
+    }
+
+    await ensureRuntimeSanity(c.env.DB);
+    const targetId =
+      typeof body.target_user_id === 'number' && Number.isSafeInteger(body.target_user_id) && body.target_user_id > 0
+        ? body.target_user_id
+        : verified.user.id;
+    const diagnostics = await getForceChannelDiagnostics(c.env, targetId);
+    return c.json({ ok: true, bot_handle: BOT_HANDLE, diagnostics });
   });
 
   // Block ALL non-verification routes on the Mini App API

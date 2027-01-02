@@ -95,6 +95,9 @@ export async function ensureRuntimeSanity(db: D1Database, force = false): Promis
       .bind(key, value, now),
   );
   await db.batch(stmts);
+  await repairAndNormalizeForceChannels(db).catch((err) => {
+    console.warn('[force_channel_repair] non-fatal startup repair error:', redactSensitive(err));
+  });
   lastSanityOkAt = now;
   return { ok: true, missingTables: [] };
 }
@@ -1213,6 +1216,287 @@ export function resolveChannelButtonUrl(
     if (isSafeExternalUrl(built)) return built;
   }
   return null;
+}
+
+export interface ForceChannelRepairSummary {
+  totalBefore: number;
+  repaired: number;
+  purged: number;
+  deduped: number;
+  migratedJoins: number;
+  remaining: number;
+}
+
+/**
+ * Deterministic, schema-safe D1 repair helper for force_channels & channel_joins.
+ * Normalizes chat_id (-100... / @username) and invite_link (https://...),
+ * purges corrupted/unusable rows with no valid URL, deduplicates collisions,
+ * and keeps channel_joins aligned with canonical chat_id values.
+ */
+export async function repairAndNormalizeForceChannels(db: D1Database): Promise<ForceChannelRepairSummary> {
+  const { results: rawRows } = await db
+    .prepare('SELECT * FROM force_channels ORDER BY is_active DESC, bot_is_admin DESC, id DESC')
+    .all<ForceChannelRow>();
+  const rows = rawRows || [];
+
+  let repaired = 0;
+  let purged = 0;
+  let deduped = 0;
+  let migratedJoins = 0;
+  const seenCanonical = new Map<string, string>(); // lower(canonical) -> canonical chat_id
+  const validCanonicalLower = new Set<string>();
+
+  for (const row of rows) {
+    const rawChatId = String(row.chat_id || '').trim();
+    const normChatId = normalizeChannelId(rawChatId);
+    const stageValid = row.stage === 'bot_start' || row.stage === 'app_open';
+    const resolvedUrl = resolveChannelButtonUrl({ chat_id: normChatId, invite_link: row.invite_link });
+
+    if (!normChatId || !stageValid || !resolvedUrl) {
+      await db.prepare('DELETE FROM force_channels WHERE id = ?').bind(row.id).run();
+      purged++;
+      continue;
+    }
+
+    const key = normChatId.toLowerCase();
+    if (seenCanonical.has(key)) {
+      await db.prepare('DELETE FROM force_channels WHERE id = ?').bind(row.id).run();
+      deduped++;
+      continue;
+    }
+    seenCanonical.set(key, normChatId);
+    validCanonicalLower.add(key);
+
+    const nextTitle = String(row.title || '').trim() || normChatId;
+    if (normChatId !== rawChatId || resolvedUrl !== (row.invite_link || '').trim() || nextTitle !== row.title) {
+      const res = await db
+        .prepare('UPDATE force_channels SET chat_id = ?, title = ?, invite_link = ? WHERE id = ?')
+        .bind(normChatId, nextTitle, resolvedUrl, row.id)
+        .run()
+        .catch(() => null);
+      if (res) repaired++;
+    }
+  }
+
+  // Align channel_joins chat_id values & remove orphaned rows pointing at purged channels
+  const { results: joinRows } = await db
+    .prepare('SELECT id, tg_id, chat_id FROM channel_joins')
+    .all<{ id: number; tg_id: number; chat_id: string }>()
+    .catch(() => ({ results: [] as Array<{ id: number; tg_id: number; chat_id: string }> }));
+
+  for (const jr of joinRows || []) {
+    const rawCid = String(jr.chat_id || '').trim();
+    const normCid = normalizeChannelId(rawCid);
+    const canonical = seenCanonical.get(normCid.toLowerCase());
+    if (!canonical || !validCanonicalLower.has(canonical.toLowerCase())) {
+      // Only remove orphan join rows when force_channels itself is empty or row truly doesn't match any valid channel
+      await db.prepare('DELETE FROM channel_joins WHERE id = ?').bind(jr.id).run().catch(() => undefined);
+      migratedJoins++;
+      continue;
+    }
+    if (rawCid !== canonical) {
+      const upd = await db
+        .prepare('UPDATE OR IGNORE channel_joins SET chat_id = ? WHERE id = ?')
+        .bind(canonical, jr.id)
+        .run()
+        .catch(() => null);
+      if (!upd || (upd.meta.changes ?? 0) === 0) {
+        await db.prepare('DELETE FROM channel_joins WHERE id = ?').bind(jr.id).run().catch(() => undefined);
+      }
+      migratedJoins++;
+    }
+  }
+
+  const summary: ForceChannelRepairSummary = {
+    totalBefore: rows.length,
+    repaired,
+    purged,
+    deduped,
+    migratedJoins,
+    remaining: seenCanonical.size,
+  };
+  if (repaired > 0 || purged > 0 || deduped > 0 || migratedJoins > 0) {
+    console.info('[force_channel_repair]', JSON.stringify(summary));
+  }
+  return summary;
+}
+
+/**
+ * Hard-resets all force_channels and channel_joins rows cleanly (admin action).
+ */
+export async function resetForceChannelsHard(
+  env: Env,
+  adminTgId: number,
+): Promise<{ deletedChannels: number; deletedJoins: number }> {
+  const chCount = (await env.DB.prepare('SELECT COUNT(*) AS c FROM force_channels').first<{ c: number }>())?.c ?? 0;
+  const jCount = (await env.DB.prepare('SELECT COUNT(*) AS c FROM channel_joins').first<{ c: number }>())?.c ?? 0;
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM channel_joins'),
+    env.DB.prepare('DELETE FROM force_channels'),
+  ]);
+  await logAudit(env.DB, 'force_channels_hard_reset', adminTgId, {
+    deleted_channels: chCount,
+    deleted_joins: jCount,
+  });
+  return { deletedChannels: chCount, deletedJoins: jCount };
+}
+
+export interface ForceChannelDiagnosticEntry {
+  id: number;
+  raw_chat_id: string;
+  normalized_chat_id: string;
+  title: string;
+  stage: ForceChannelStage;
+  is_active: boolean;
+  db_bot_is_admin: boolean;
+  resolved_url: string | null;
+  invite_ok: boolean;
+  bot_live_status: string;
+  bot_error_code: number | null;
+  bot_error_desc: string | null;
+  user_live_status: string;
+  user_error_code: number | null;
+  user_error_desc: string | null;
+  user_join_request_found: boolean;
+  user_active_join_found: boolean;
+  total_joined: number;
+  pending_requests: number;
+}
+
+export interface ForceChannelDiagnostics {
+  repair: ForceChannelRepairSummary;
+  total_channels: number;
+  active_channels: number;
+  disabled_channels: number;
+  bot_token_present: boolean;
+  bot_id: number | null;
+  target_user_id: number;
+  channels: ForceChannelDiagnosticEntry[];
+}
+
+/**
+ * Admin-only live diagnostic snapshot for force channels:
+ * returns exact channel count, normalized IDs, resolved URLs, live bot admin status,
+ * target user membership status, and raw Telegram error codes/descriptions.
+ */
+export async function getForceChannelDiagnostics(
+  env: Env,
+  targetUserId: number,
+): Promise<ForceChannelDiagnostics> {
+  const repair = await repairAndNormalizeForceChannels(env.DB);
+  const rows = await getChannelsWithCounts(env.DB);
+  const botTokenPresent = Boolean(env.BOT_TOKEN && env.BOT_TOKEN.trim());
+  const botId = botTokenPresent ? await getBotTelegramId(env.BOT_TOKEN) : null;
+
+  const { results: userJoins } = await env.DB
+    .prepare('SELECT chat_id, left_at FROM channel_joins WHERE tg_id = ?')
+    .bind(targetUserId)
+    .all<{ chat_id: string; left_at: number | null }>()
+    .catch(() => ({ results: [] as Array<{ chat_id: string; left_at: number | null }> }));
+
+  const entries: ForceChannelDiagnosticEntry[] = await Promise.all(
+    rows.map(async (ch) => {
+      const normalizedChatId = normalizeChannelId(ch.chat_id);
+      const resolvedUrl = resolveChannelButtonUrl(ch);
+      const matchingJoins = (userJoins || []).filter((j) => channelIdsMatch(j.chat_id, ch.chat_id));
+      const userJoinReq = matchingJoins.some((j) => j.left_at === -1);
+      const userActiveJoin = matchingJoins.some((j) => j.left_at === null);
+
+      let botLiveStatus = 'unchecked';
+      let botErrCode: number | null = null;
+      let botErrDesc: string | null = null;
+      let userLiveStatus = 'unchecked';
+      let userErrCode: number | null = null;
+      let userErrDesc: string | null = null;
+
+      if (botTokenPresent && botId) {
+        try {
+          const bRes = await fetchWithTimeout(
+            `https://api.telegram.org/bot${env.BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(normalizedChatId)}&user_id=${botId}`,
+            undefined,
+            3000,
+          );
+          const bJson = (await bRes.json().catch(() => ({ ok: false }))) as {
+            ok: boolean;
+            error_code?: number;
+            description?: string;
+            result?: { status?: string };
+          };
+          if (bJson.ok && bJson.result?.status) {
+            botLiveStatus = bJson.result.status;
+          } else {
+            botLiveStatus = 'error';
+            botErrCode = bJson.error_code ?? bRes.status;
+            botErrDesc = redactSensitive(bJson.description || `HTTP ${bRes.status}`).slice(0, 120);
+          }
+        } catch (err) {
+          botLiveStatus = 'timeout_or_net';
+          botErrDesc = redactSensitive(err).slice(0, 120);
+        }
+      } else if (!botTokenPresent) {
+        botLiveStatus = 'missing_bot_token';
+      }
+
+      if (botTokenPresent && targetUserId > 0) {
+        try {
+          const uRes = await fetchWithTimeout(
+            `https://api.telegram.org/bot${env.BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(normalizedChatId)}&user_id=${targetUserId}`,
+            undefined,
+            3000,
+          );
+          const uJson = (await uRes.json().catch(() => ({ ok: false }))) as {
+            ok: boolean;
+            error_code?: number;
+            description?: string;
+            result?: { status?: string };
+          };
+          if (uJson.ok && uJson.result?.status) {
+            userLiveStatus = uJson.result.status;
+          } else {
+            userLiveStatus = 'error';
+            userErrCode = uJson.error_code ?? uRes.status;
+            userErrDesc = redactSensitive(uJson.description || `HTTP ${uRes.status}`).slice(0, 120);
+          }
+        } catch (err) {
+          userLiveStatus = 'timeout_or_net';
+          userErrDesc = redactSensitive(err).slice(0, 120);
+        }
+      }
+
+      return {
+        id: ch.id,
+        raw_chat_id: ch.chat_id,
+        normalized_chat_id: normalizedChatId,
+        title: ch.title,
+        stage: ch.stage,
+        is_active: Boolean(ch.is_active),
+        db_bot_is_admin: Boolean(ch.bot_is_admin),
+        resolved_url: resolvedUrl,
+        invite_ok: Boolean(resolvedUrl),
+        bot_live_status: botLiveStatus,
+        bot_error_code: botErrCode,
+        bot_error_desc: botErrDesc,
+        user_live_status: userLiveStatus,
+        user_error_code: userErrCode,
+        user_error_desc: userErrDesc,
+        user_join_request_found: userJoinReq,
+        user_active_join_found: userActiveJoin,
+        total_joined: ch.join_count ?? 0,
+        pending_requests: ch.pending_request_count ?? 0,
+      };
+    }),
+  );
+
+  return {
+    repair,
+    total_channels: entries.length,
+    active_channels: entries.filter((e) => e.is_active && e.db_bot_is_admin).length,
+    disabled_channels: entries.filter((e) => !e.is_active || !e.db_bot_is_admin).length,
+    bot_token_present: botTokenPresent,
+    bot_id: botId,
+    target_user_id: targetUserId,
+    channels: entries,
+  };
 }
 
 export async function sendAdminForceChannelAlert(

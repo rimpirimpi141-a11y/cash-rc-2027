@@ -13,6 +13,7 @@ import {
   getAllAdminIds,
   getChannelsWithCounts,
   getChatState,
+  getForceChannelDiagnostics,
   getOneTimeBonusStatus,
   getRawSetting,
   getRcStockSummary,
@@ -29,7 +30,9 @@ import {
   processInstantStockWithdrawal,
   recordJoinRequest,
   redeemGiftcode,
+  repairAndNormalizeForceChannels,
   resetAllDeviceVerifications,
+  resetForceChannelsHard,
   resetSingleUserDevice,
   resolveAndSaveForceChannel,
   resolveChannelButtonUrl,
@@ -65,26 +68,34 @@ import {
   type WithdrawalRow,
 } from './types';
 
-// Telegram Bot API 9.4 button styling extensions
+// Standard Bot API button builders with optional Bot API 9.4 style (zero custom emoji IDs)
 type ButtonStyle = 'primary' | 'success' | 'danger';
-type StyledKeyboardButton = KeyboardButton & { style?: ButtonStyle; icon_custom_emoji_id?: string };
-type StyledInlineButton = InlineKeyboardButton & { style?: ButtonStyle; icon_custom_emoji_id?: string };
+type StyledKeyboardButton = KeyboardButton & { style?: ButtonStyle };
+type StyledInlineButton = InlineKeyboardButton & { style?: ButtonStyle };
 
-// Strict SINGLE premium emoji per button: clean text only (zero duplicate static Unicode emojis)
-function replyBtn(text: string, style: ButtonStyle, iconId: string): StyledKeyboardButton {
-  return { text, style, icon_custom_emoji_id: iconId };
+// Strict SINGLE standard Unicode emoji per button + crisp label text (zero broken custom emojis)
+function withSingleEmoji(label: string, icon?: string): string {
+  const cleanLabel = String(label ?? '').trim();
+  const cleanIcon = String(icon ?? '').trim();
+  if (!cleanIcon) return cleanLabel;
+  if (cleanLabel.startsWith(cleanIcon)) return cleanLabel;
+  return `${cleanIcon} ${cleanLabel}`;
 }
 
-function inlineCbBtn(text: string, callback_data: string, style: ButtonStyle, iconId?: string): StyledInlineButton {
-  return iconId ? { text, callback_data, style, icon_custom_emoji_id: iconId } : { text, callback_data, style };
+function replyBtn(text: string, style: ButtonStyle, icon?: string): StyledKeyboardButton {
+  return { text: withSingleEmoji(text, icon), style };
 }
 
-function inlineUrlBtn(text: string, url: string, style: ButtonStyle, iconId?: string): StyledInlineButton {
-  return iconId ? { text, url, style, icon_custom_emoji_id: iconId } : { text, url, style };
+function inlineCbBtn(text: string, callback_data: string, style: ButtonStyle, icon?: string): StyledInlineButton {
+  return { text: withSingleEmoji(text, icon), callback_data, style };
 }
 
-function inlineWebAppBtn(text: string, url: string, style: ButtonStyle, iconId?: string): StyledInlineButton {
-  return iconId ? { text, web_app: { url }, style, icon_custom_emoji_id: iconId } : { text, web_app: { url }, style };
+function inlineUrlBtn(text: string, url: string, style: ButtonStyle, icon?: string): StyledInlineButton {
+  return { text: withSingleEmoji(text, icon), url, style };
+}
+
+function inlineWebAppBtn(text: string, url: string, style: ButtonStyle, icon?: string): StyledInlineButton {
+  return { text: withSingleEmoji(text, icon), web_app: { url }, style };
 }
 
 function stripMarkupStyles(markup: unknown): unknown {
@@ -103,6 +114,29 @@ function stripMarkupStyles(markup: unknown): unknown {
     clone.inline_keyboard = clone.inline_keyboard.map((row) => (Array.isArray(row) ? row.map(cleanBtn) : row));
   }
   return clone;
+}
+
+/**
+ * Extracts callback-only standard inline_keyboard buttons so "Verify Channels"
+ * is never dropped even if Telegram rejects a URL/web_app button.
+ */
+function callbackOnlyInlineMarkup(markup: unknown): unknown {
+  const stripped = stripMarkupStyles(markup);
+  if (!stripped || typeof stripped !== 'object') return undefined;
+  const clone = { ...(stripped as Record<string, unknown>) };
+  if (!Array.isArray(clone.inline_keyboard)) return undefined;
+  const nextRows = clone.inline_keyboard
+    .map((row) => {
+      if (!Array.isArray(row)) return [];
+      return row.filter((rawBtn) => {
+        if (!rawBtn || typeof rawBtn !== 'object') return false;
+        const btn = rawBtn as Record<string, unknown>;
+        return typeof btn.callback_data === 'string' && btn.callback_data.length > 0;
+      });
+    })
+    .filter((row) => row.length > 0);
+  if (nextRows.length === 0) return undefined;
+  return { inline_keyboard: nextRows };
 }
 
 /**
@@ -442,7 +476,7 @@ export function createBot(env: Env): Bot {
     return res;
   });
 
-  // Multi-tier guaranteed reply helper: never strips reply_markup when valid/callback buttons exist
+  // Multi-tier guaranteed reply helper: NEVER drops reply_markup to empty/undefined for inline keyboards
   async function replyGuaranteed(
     ctx: Context,
     tgId: number,
@@ -459,7 +493,7 @@ export function createBot(env: Env): Bot {
       });
     } catch (err1) {
       console.warn(`[bot] replyGuaranteed tier-1 failed chat_id=${tgId} step=${step}${chMeta} error=${redactSensitive(err1)}`);
-      const plain = stripTelegramHtml(html) || `${APP_NAME} — Please tap /start to continue.`;
+      const plain = stripTelegramHtml(html) || `${APP_NAME} (${BOT_HANDLE}) — Please tap /start to continue.`;
       const cleanMarkup = replyMarkup ? stripMarkupStyles(replyMarkup) : undefined;
       try {
         return await ctx.reply(plain, {
@@ -480,14 +514,74 @@ export function createBot(env: Env): Bot {
               );
             }
           }
+          const cbOnly = callbackOnlyInlineMarkup(replyMarkup);
+          if (cbOnly) {
+            try {
+              return await ctx.reply(plain, {
+                reply_markup: cbOnly as NonNullable<Parameters<typeof ctx.reply>[1]>['reply_markup'],
+              });
+            } catch (err4) {
+              console.error(
+                `[bot] replyGuaranteed tier-4 callback-buttons failed chat_id=${tgId} step=${step}${chMeta} error=${redactSensitive(err4)}`,
+              );
+            }
+          }
+          // Never send a buttonless gate message if the caller provided inline buttons
+          console.error(`[bot] replyGuaranteed preserved-markup exhausted chat_id=${tgId} step=${step}${chMeta}`);
+          return undefined;
         }
         try {
           return await ctx.reply(plain);
-        } catch (err4) {
-          console.error(`[bot] replyGuaranteed FAILED chat_id=${tgId} step=${step}${chMeta} error=${redactSensitive(err4)}`);
+        } catch (err5) {
+          console.error(`[bot] replyGuaranteed FAILED chat_id=${tgId} step=${step}${chMeta} error=${redactSensitive(err5)}`);
           return undefined;
         }
       }
+    }
+  }
+
+  // Helper to format admin-only force-channel diagnostics cleanly
+  async function sendForceChannelDiagnostics(ctx: Context, targetUserId: number, edit = false) {
+    const diag = await getForceChannelDiagnostics(env, targetUserId);
+    const headerLines = [
+      `Total Channels: <b>${diag.total_channels}</b> (Active: <b>${diag.active_channels}</b> · Disabled: <b>${diag.disabled_channels}</b>)`,
+      `BOT_TOKEN Present: <b>${diag.bot_token_present ? 'YES' : 'NO'}</b> · Bot ID: <code>${diag.bot_id ?? 'n/a'}</code>`,
+      `Target User: <code>${diag.target_user_id}</code>`,
+      `Repair Run: repaired=${diag.repair.repaired} purged=${diag.repair.purged} deduped=${diag.repair.deduped} joinsMigrated=${diag.repair.migratedJoins}`,
+    ];
+    const chLines =
+      diag.channels.length === 0
+        ? ['', '<i>No force channels configured (gate passes open).</i>']
+        : diag.channels.flatMap((c, idx) => {
+            const botErr = c.bot_error_code ? ` (err ${c.bot_error_code}: ${escapeHtml(c.bot_error_desc || 'err')})` : '';
+            const usrErr = c.user_error_code ? ` (err ${c.user_error_code}: ${escapeHtml(c.user_error_desc || 'err')})` : '';
+            return [
+              '',
+              `<b>${idx + 1}. ${escapeHtml(c.title)}</b> [${c.stage}]`,
+              `ID: <code>${escapeHtml(c.normalized_chat_id)}</code> (raw: <code>${escapeHtml(c.raw_chat_id)}</code>)`,
+              `DB: ${c.is_active ? 'ACTIVE' : 'OFF'} · admin=${c.db_bot_is_admin ? 'YES' : 'NO'} · link=${c.invite_ok ? 'OK' : 'MISSING'}`,
+              `Bot Live: <b>${escapeHtml(c.bot_live_status)}</b>${botErr}`,
+              `User Live: <b>${escapeHtml(c.user_live_status)}</b>${usrErr}`,
+              `Joins: <b>${c.total_joined}</b> · Pending Req: <b>${c.pending_requests}</b> · TargetReq: <b>${c.user_join_request_found ? 'YES' : 'NO'}</b>`,
+            ];
+          });
+
+    const msg = tgQuoteLog('FORCE CHANNEL DEBUG GATE', [...headerLines, ...chLines], EMOJI_IDS.wrench);
+    const kb = {
+      inline_keyboard: [
+        [
+          inlineCbBtn('Refresh Debug', 'adm_ch_debug', 'primary', EMOJI_IDS.wrench),
+          inlineCbBtn('Repair DB', 'adm_ch_repair', 'success', EMOJI_IDS.verifiedGreen),
+        ],
+        [inlineCbBtn('Back to Force Channels', 'adm_channels', 'primary', EMOJI_IDS.arrow)],
+      ],
+    };
+    if (edit) {
+      await ctx.editMessageText(msg, { parse_mode: 'HTML', reply_markup: kb }).catch(async () => {
+        await replyGuaranteed(ctx, ctx.from?.id ?? PRIMARY_ADMIN_ID, 'debug_gate', msg, kb);
+      });
+    } else {
+      await replyGuaranteed(ctx, ctx.from?.id ?? PRIMARY_ADMIN_ID, 'debug_gate', msg, kb);
     }
   }
 
@@ -719,7 +813,16 @@ export function createBot(env: Env): Bot {
     maintenance_mode: false,
   };
 
-  // ONLY slash command kept: /start [ref_<tg_id>]
+  // Admin-only diagnostic command: /debug-gate [optional_user_id] (also /debug_gate alias for Telegram command parser)
+  bot.command(['debug-gate', 'debug_gate'], async (ctx) => {
+    const tgId = ctx.from?.id;
+    if (!tgId || !(await isAdminUser(env, tgId))) return;
+    const rawArg = (ctx.match || '').trim();
+    const parsedTarget = /^\d+$/.test(rawArg) ? Number(rawArg) : tgId;
+    await sendForceChannelDiagnostics(ctx, parsedTarget, false);
+  });
+
+  // Main entry command: /start [ref_<tg_id>]
   // Sub-second, isolated try/catch guards, non-blocking background logs, guaranteed reply for 100% of users.
   bot.command('start', async (ctx) => {
     const from = ctx.from;
@@ -1534,6 +1637,7 @@ export function createBot(env: Env): Bot {
   // 7. Universal Force Channels
   bot.callbackQuery('adm_channels', async (ctx) => {
     if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
+    await repairAndNormalizeForceChannels(env.DB).catch(() => undefined);
     const channels = await getChannelsWithCounts(env.DB);
     const lines = channels.map((c) => {
       const statusTag = !c.is_active ? '[DISABLED]' : !c.bot_is_admin ? '[NOT ADMIN]' : '[ACTIVE]';
@@ -1548,7 +1652,14 @@ export function createBot(env: Env): Bot {
         inlineCbBtn('Add Channel', 'adm_ch_add', 'success', EMOJI_IDS.telegram),
         inlineCbBtn('Sync Admin Health', 'adm_ch_sync', 'primary', EMOJI_IDS.verifiedGreen),
       ],
+      [
+        inlineCbBtn('Debug Gate', 'adm_ch_debug', 'primary', EMOJI_IDS.wrench),
+        inlineCbBtn('Repair DB', 'adm_ch_repair', 'primary', EMOJI_IDS.bolt),
+      ],
       ...channels.map((c) => [inlineCbBtn(`Remove ${c.title}`, `adm_ch_del:${c.id}`, 'danger', EMOJI_IDS.errorCross)]),
+      ...(channels.length > 0
+        ? [[inlineCbBtn('Hard Reset All Channels', 'adm_ch_reset_ask', 'danger', EMOJI_IDS.trash)]]
+        : []),
       [inlineCbBtn('Back', 'adm_home', 'primary', EMOJI_IDS.arrow)],
     ];
     await ctx.answerCallbackQuery();
@@ -1556,6 +1667,56 @@ export function createBot(env: Env): Bot {
       tgQuoteLog('FORCE CHANNELS', lines.length ? lines : ['No force channels configured.'], EMOJI_IDS.telegram),
       { parse_mode: 'HTML', reply_markup: { inline_keyboard: kb } },
     );
+  });
+
+  bot.callbackQuery('adm_ch_debug', async (ctx) => {
+    if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
+    await ctx.answerCallbackQuery({ text: 'Running live gate diagnostics...' });
+    await sendForceChannelDiagnostics(ctx, ctx.from.id, true);
+  });
+
+  bot.callbackQuery('adm_ch_repair', async (ctx) => {
+    if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
+    const summary = await repairAndNormalizeForceChannels(env.DB);
+    await ctx.answerCallbackQuery({
+      text: `Fixed ${summary.repaired}, purged ${summary.purged}, deduped ${summary.deduped}, joins ${summary.migratedJoins}`,
+      show_alert: true,
+    });
+    await sendForceChannelDiagnostics(ctx, ctx.from.id, true);
+  });
+
+  bot.callbackQuery('adm_ch_reset_ask', async (ctx) => {
+    if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
+    await ctx.answerCallbackQuery();
+    await ctx.editMessageText(
+      tgQuoteLog(
+        'HARD RESET FORCE CHANNELS',
+        [
+          'This removes ALL rows from force_channels and channel_joins.',
+          'Users will pass straight to Device Verification until you add fresh channels.',
+        ],
+        EMOJI_IDS.warningTriangle,
+      ),
+      {
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [
+            [inlineCbBtn('YES, WIPE ALL CHANNELS', 'adm_ch_reset_go', 'danger', EMOJI_IDS.trash)],
+            [inlineCbBtn('Cancel', 'adm_channels', 'primary', EMOJI_IDS.errorCross)],
+          ],
+        },
+      },
+    );
+  });
+
+  bot.callbackQuery('adm_ch_reset_go', async (ctx) => {
+    if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
+    const res = await resetForceChannelsHard(env, ctx.from.id);
+    await ctx.answerCallbackQuery({
+      text: `Cleared ${res.deletedChannels} channel(s) & ${res.deletedJoins} join record(s).`,
+      show_alert: true,
+    });
+    await renderAdminHome(ctx, true);
   });
 
   bot.callbackQuery('adm_ch_add', async (ctx) => {
@@ -1602,6 +1763,7 @@ export function createBot(env: Env): Bot {
 
   bot.callbackQuery('adm_ch_sync', async (ctx) => {
     if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
+    await repairAndNormalizeForceChannels(env.DB).catch(() => undefined);
     const rows = (await env.DB.prepare('SELECT * FROM force_channels WHERE is_active = 1').all<ForceChannelRow>()).results || [];
     let ok = 0;
     let disabled = 0;
