@@ -46,6 +46,8 @@ import {
 import {
   EMOJI_IDS,
   escapeHtml,
+  getEmojiFallback,
+  isCustomEmojiId,
   isTelegramButtonStyleError,
   isTelegramEntityError,
   stripTelegramHtml,
@@ -68,13 +70,13 @@ import {
   type WithdrawalRow,
 } from './types';
 
-// Standard Bot API button builders with optional Bot API 9.4 style (zero custom emoji IDs)
+// Telegram Bot API 9.4 button styling with restored custom emoji IDs.
+// Falls back to Unicode emoji + standard buttons ONLY on explicit Telegram 400/403 retry failure.
 type ButtonStyle = 'primary' | 'success' | 'danger';
-type StyledKeyboardButton = KeyboardButton & { style?: ButtonStyle };
-type StyledInlineButton = InlineKeyboardButton & { style?: ButtonStyle };
+type StyledKeyboardButton = KeyboardButton & { style?: ButtonStyle; icon_custom_emoji_id?: string };
+type StyledInlineButton = InlineKeyboardButton & { style?: ButtonStyle; icon_custom_emoji_id?: string };
 
-// Strict SINGLE standard Unicode emoji per button + crisp label text (zero broken custom emojis)
-function withSingleEmoji(label: string, icon?: string): string {
+function withUnicodeIcon(label: string, icon?: string): string {
   const cleanLabel = String(label ?? '').trim();
   const cleanIcon = String(icon ?? '').trim();
   if (!cleanIcon) return cleanLabel;
@@ -82,20 +84,28 @@ function withSingleEmoji(label: string, icon?: string): string {
   return `${cleanIcon} ${cleanLabel}`;
 }
 
+function buildStyledTextAndIcon(text: string, icon?: string): { text: string; icon_custom_emoji_id?: string } {
+  const cleanText = String(text ?? '').trim();
+  if (isCustomEmojiId(icon)) {
+    return { text: cleanText, icon_custom_emoji_id: icon.trim() };
+  }
+  return { text: withUnicodeIcon(cleanText, icon) };
+}
+
 function replyBtn(text: string, style: ButtonStyle, icon?: string): StyledKeyboardButton {
-  return { text: withSingleEmoji(text, icon), style };
+  return { ...buildStyledTextAndIcon(text, icon), style };
 }
 
 function inlineCbBtn(text: string, callback_data: string, style: ButtonStyle, icon?: string): StyledInlineButton {
-  return { text: withSingleEmoji(text, icon), callback_data, style };
+  return { ...buildStyledTextAndIcon(text, icon), callback_data, style };
 }
 
 function inlineUrlBtn(text: string, url: string, style: ButtonStyle, icon?: string): StyledInlineButton {
-  return { text: withSingleEmoji(text, icon), url, style };
+  return { ...buildStyledTextAndIcon(text, icon), url, style };
 }
 
 function inlineWebAppBtn(text: string, url: string, style: ButtonStyle, icon?: string): StyledInlineButton {
-  return { text: withSingleEmoji(text, icon), web_app: { url }, style };
+  return { ...buildStyledTextAndIcon(text, icon), web_app: { url }, style };
 }
 
 function stripMarkupStyles(markup: unknown): unknown {
@@ -103,8 +113,15 @@ function stripMarkupStyles(markup: unknown): unknown {
   const clone = { ...(markup as Record<string, unknown>) };
   const cleanBtn = (btn: Record<string, unknown>) => {
     const out = { ...btn };
+    const customId = typeof out.icon_custom_emoji_id === 'string' ? out.icon_custom_emoji_id : undefined;
     delete out.style;
     delete out.icon_custom_emoji_id;
+    if (customId && typeof out.text === 'string') {
+      const fallback = getEmojiFallback(customId);
+      if (fallback && !out.text.includes(fallback)) {
+        out.text = `${fallback} ${out.text}`.trim();
+      }
+    }
     return out;
   };
   if (Array.isArray(clone.keyboard)) {
@@ -199,53 +216,44 @@ export function mainReplyMarkup(isAdmin: boolean) {
   return { keyboard, resize_keyboard: true, is_persistent: true };
 }
 
-// Compact side-by-side Force Channel buttons (2 per row) + guaranteed Verify Channels row
+// Mandatory numbered Force Channel inline buttons ("Force Channel 1", "Force Channel 2", ...) + final "Verify" button
 function forceJoinInlineMarkup(channels: ForceChannelRow[]) {
   const rows: StyledInlineButton[][] = [];
-  const valid: Array<{ ch: ForceChannelRow; url: string }> = [];
+  const valid: Array<{ label: string; url: string }> = [];
 
-  for (const ch of channels) {
-    const url = resolveChannelButtonUrl(ch);
-    if (url) valid.push({ ch, url });
+  for (let i = 0; i < channels.length; i++) {
+    const url = resolveChannelButtonUrl(channels[i]);
+    if (url) valid.push({ label: `Force Channel ${i + 1}`, url });
   }
 
   for (let i = 0; i < valid.length; i += 2) {
-    const row: StyledInlineButton[] = [];
-    const first = valid[i];
-    const firstTitle = (first.ch.title || 'Channel').trim();
-    const firstLabel = firstTitle.length > 18 ? `${firstTitle.slice(0, 16)}..` : firstTitle;
-    row.push(inlineUrlBtn(firstLabel, first.url, 'primary', EMOJI_IDS.telegram));
-
+    const row: StyledInlineButton[] = [inlineUrlBtn(valid[i].label, valid[i].url, 'primary', EMOJI_IDS.telegram)];
     if (i + 1 < valid.length) {
-      const second = valid[i + 1];
-      const secondTitle = (second.ch.title || 'Channel').trim();
-      const secondLabel = secondTitle.length > 18 ? `${secondTitle.slice(0, 16)}..` : secondTitle;
-      row.push(inlineUrlBtn(secondLabel, second.url, 'primary', EMOJI_IDS.telegram));
+      row.push(inlineUrlBtn(valid[i + 1].label, valid[i + 1].url, 'primary', EMOJI_IDS.telegram));
     }
     rows.push(row);
   }
 
-  rows.push([inlineCbBtn('Verify Channels', 'verify_bot_start', 'success', EMOJI_IDS.verifiedGreen)]);
+  rows.push([inlineCbBtn('Verify', 'verify_bot_start', 'success', EMOJI_IDS.verifiedGreen)]);
   return { inline_keyboard: rows };
 }
 
 function formatForceJoinLines(channels: ForceChannelRow[], intro?: string): string[] {
   const lines: string[] = intro ? [intro] : [];
-  const unlinked = channels.filter((ch) => !resolveChannelButtonUrl(ch));
-  if (intro && unlinked.length > 0) {
-    lines.push('');
-    lines.push('<b>Channels missing direct link (ask admin to update invite link):</b>');
+  if (channels.length === 0) {
+    lines.push('No extra channels are currently pending. Tap <b>Verify</b> below to continue to Device Verification.');
+    return lines;
   }
-  const source = intro ? unlinked : channels;
-  for (let idx = 0; idx < source.length; idx++) {
-    const ch = source[idx];
+  if (intro) lines.push('');
+  for (let idx = 0; idx < channels.length; idx++) {
+    const ch = channels[idx];
     const hasUrl = Boolean(resolveChannelButtonUrl(ch));
     const normId = normalizeChannelId(ch.chat_id);
     if (hasUrl) {
-      lines.push(`${idx + 1}. <b>${escapeHtml(ch.title)}</b>`);
+      lines.push(`${idx + 1}. <b>Force Channel ${idx + 1}:</b> ${escapeHtml(ch.title)}`);
     } else {
       lines.push(
-        `${idx + 1}. <b>${escapeHtml(ch.title)}</b> (<code>${escapeHtml(normId)}</code> — link unavailable)`,
+        `${idx + 1}. <b>Force Channel ${idx + 1}:</b> ${escapeHtml(ch.title)} (<code>${escapeHtml(normId)}</code> — link unavailable)`,
       );
     }
   }
@@ -926,9 +934,12 @@ export function createBot(env: Env): Bot {
               return tgId === PRIMARY_ADMIN_ID;
             })();
 
-      // Stage 1: Force Channels (compact 2-per-row buttons — admins bypass so panel access is never locked out)
-      if (!isAdmin && !gate.passed && gate.missing.length > 0) {
+      // Stage 1 (MANDATORY ORDER: /start -> Join Channels -> Verify -> Device Verification -> Menu)
+      // For non-admin users, ALWAYS show numbered Force Channel inline buttons + final Verify button.
+      if (!isAdmin) {
         currentStep = 'reply_force_channels';
+        const activeChannels = await getActiveChannels(env.DB, 'bot_start').catch(() => [] as ForceChannelRow[]);
+        const channelsToShow = activeChannels.length > 0 ? activeChannels : gate.missing;
         await replyGuaranteed(
           ctx,
           tgId,
@@ -937,28 +948,28 @@ export function createBot(env: Env): Bot {
             tgQuoteLog(
               'COMPLETE MEMBERSHIP',
               formatForceJoinLines(
-                gate.missing,
-                'Join all required channels below (join requests count too), then tap <b>Verify Channels</b>.',
+                channelsToShow,
+                channelsToShow.length > 0
+                  ? 'Join all required channels below (join requests count too), then tap <b>Verify</b>.'
+                  : 'Membership check ready. Tap <b>Verify</b> below to continue to Device Verification.',
               ),
               EMOJI_IDS.warningTriangle,
             ),
-          forceJoinInlineMarkup(gate.missing),
-          gate.missing.map((c) => normalizeChannelId(c.chat_id)),
+          forceJoinInlineMarkup(channelsToShow),
+          channelsToShow.map((c) => normalizeChannelId(c.chat_id)),
         );
         return;
       }
 
-      // Stage 2: One-Time Device Shield Gate (primary admin 8838351233 + DB admins always bypass)
+      // Stage 2: Only admins reach this point directly from /start (non-admins pass Verify -> Device Verification first).
+      // Primary admin 8838351233 + DB admins always bypass Device Shield so panel access is never locked out.
       currentStep = 'device_check';
-      let verified = isAdmin;
-      if (!verified) {
-        try {
-          verified = await isUserDeviceVerified(env.DB, user, settings, isAdmin);
-        } catch (err) {
-          console.error(`[start] user_id=${tgId} step=device_check error=${redactSensitive(err)}`);
-          verified = !settings.device_verify_enabled || Boolean(user.device_verified);
-        }
-      }
+      const verified: boolean = isAdmin
+        ? true
+        : await isUserDeviceVerified(env.DB, user, settings, false).catch((err) => {
+            console.error(`[start] user_id=${tgId} step=device_check error=${redactSensitive(err)}`);
+            return !settings.device_verify_enabled || Boolean(user.device_verified);
+          });
 
       if (!verified) {
         currentStep = 'reply_device_gate';
@@ -1114,41 +1125,111 @@ export function createBot(env: Env): Bot {
     );
   });
 
+  async function renderWithdrawMenu(ctx: Context, tgId: number, edit = false) {
+    const user = (await getUser(env.DB, tgId))!;
+    const settings = await getSettings(env.DB);
+    const required = Math.max(settings.min_withdraw, settings.withdraw_amount);
+
+    const text = tgQuoteLog(
+      'INSTANT PLAY STORE PAYOUT',
+      [
+        `Vault Balance: <b>INR ${user.balance}</b>`,
+        `Withdrawal Amount: <b>INR ${settings.withdraw_amount}</b> (Min INR ${required})`,
+        `Live Funds Pool: <b>INR ${settings.total_funds}</b>`,
+        `Delivery: <b>Instant code in private chat</b>`,
+      ],
+      EMOJI_IDS.playStorePrimary,
+    );
+    const markup = {
+      inline_keyboard: [
+        [
+          inlineCbBtn('Withdraw Now', 'usr_withdraw_now', 'success', EMOJI_IDS.playStorePrimary),
+          inlineCbBtn('Withdraw History', 'usr_wd_history', 'primary', EMOJI_IDS.bell),
+        ],
+      ],
+    };
+
+    if (edit) {
+      await ctx.editMessageText(text, { parse_mode: 'HTML', reply_markup: markup }).catch(async () => {
+        await replyGuaranteed(ctx, tgId, 'withdraw_menu', text, markup);
+      });
+    } else {
+      await replyGuaranteed(ctx, tgId, 'withdraw_menu', text, markup);
+    }
+  }
+
   bot.hears(/Withdraw$/i, async (ctx) => {
     const tgId = ctx.from!.id;
     await clearChatState(env.DB, tgId);
     if (!(await requireFullGate(ctx, tgId))) return;
+    await renderWithdrawMenu(ctx, tgId, false);
+  });
+
+  bot.callbackQuery('usr_withdraw_menu', async (ctx) => {
+    const tgId = ctx.from.id;
+    if (!(await requireFullGate(ctx, tgId))) {
+      await ctx.answerCallbackQuery({ text: 'Complete verification first', show_alert: true });
+      return;
+    }
+    await ctx.answerCallbackQuery().catch(() => undefined);
+    await renderWithdrawMenu(ctx, tgId, true);
+  });
+
+  bot.callbackQuery('usr_withdraw_now', async (ctx) => {
+    const tgId = ctx.from.id;
+    if (!(await requireFullGate(ctx, tgId))) {
+      await ctx.answerCallbackQuery({ text: 'Complete verification first', show_alert: true });
+      return;
+    }
     const user = (await getUser(env.DB, tgId))!;
     const settings = await getSettings(env.DB);
     const required = Math.max(settings.min_withdraw, settings.withdraw_amount);
-    const canClaim = !settings.maintenance_mode && user.balance >= required && settings.total_funds >= settings.withdraw_amount;
+    const shortfall = Math.max(0, required - user.balance);
+    const canClaim =
+      !settings.maintenance_mode &&
+      user.balance >= required &&
+      settings.total_funds >= settings.withdraw_amount;
+
+    const statusLine = settings.maintenance_mode
+      ? 'Status: <b>Withdrawals temporarily paused for maintenance</b>'
+      : user.balance < required
+        ? `Status: <b>Need INR ${shortfall} more balance to withdraw</b>`
+        : settings.total_funds < settings.withdraw_amount
+          ? 'Status: <b>Live Funds Pool is refilling — try again shortly</b>'
+          : 'Status: <b>Ready for instant Play Store delivery</b>';
 
     const rows: StyledInlineButton[][] = [];
     if (canClaim) {
       rows.push([
         inlineCbBtn(
-          `Redeem INR ${settings.withdraw_amount} Now`,
+          `Confirm Withdraw INR ${settings.withdraw_amount}`,
           'usr_withdraw_instant',
           'success',
-          EMOJI_IDS.playStorePrimary,
+          EMOJI_IDS.verifiedGreen,
         ),
       ]);
     }
-    rows.push([inlineCbBtn('Withdrawal History', 'usr_wd_history', 'primary', EMOJI_IDS.bell)]);
+    rows.push([
+      inlineCbBtn('Withdraw History', 'usr_wd_history', 'primary', EMOJI_IDS.bell),
+      inlineCbBtn('Back', 'usr_withdraw_menu', 'primary', EMOJI_IDS.arrow),
+    ]);
 
-    await ctx.reply(
-      tgQuoteLog(
-        'INSTANT PLAY STORE PAYOUT',
-        [
-          `Vault Balance: <b>INR ${user.balance}</b>`,
-          `Withdrawal Amount: <b>INR ${settings.withdraw_amount}</b> (Min INR ${required})`,
-          `Live Funds Pool: <b>INR ${settings.total_funds}</b>`,
-          `Delivery: <b>Instant code in private chat</b>`,
-        ],
-        EMOJI_IDS.playStorePrimary,
-      ),
-      { parse_mode: 'HTML', reply_markup: { inline_keyboard: rows } },
+    const text = tgQuoteLog(
+      'WITHDRAW NOW',
+      [
+        `Your Balance: <b>INR ${user.balance}</b>`,
+        `Payout Size: <b>INR ${settings.withdraw_amount}</b> (Fee INR ${settings.withdraw_fee})`,
+        `Play Store RC Value: <b>INR ${settings.net_rc_value}</b>`,
+        `Live Funds Pool: <b>INR ${settings.total_funds}</b>`,
+        statusLine,
+      ],
+      EMOJI_IDS.cashAlt,
     );
+
+    await ctx.answerCallbackQuery().catch(() => undefined);
+    await ctx.editMessageText(text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: rows } }).catch(async () => {
+      await replyGuaranteed(ctx, tgId, 'withdraw_now', text, { inline_keyboard: rows });
+    });
   });
 
   bot.callbackQuery('usr_withdraw_instant', async (ctx) => {
@@ -1164,36 +1245,53 @@ export function createBot(env: Env): Bot {
       return;
     }
     await ctx.answerCallbackQuery({ text: 'Code delivered!' });
-    await ctx.editMessageText(
-      tgQuoteLog(
-        'INSTANT PAYOUT DELIVERED',
-        [
-          `Receipt: <code>#${res.withdrawal.id}</code>`,
-          `Deducted: <b>INR ${res.withdrawal.gross_amount}</b>` +
-            (res.withdrawal.fee_amount > 0 ? ` (Fee INR ${res.withdrawal.fee_amount})` : ''),
-          `Play Store RC Value: <b>INR ${res.withdrawal.net_rc_value}</b>`,
-          `Code: <code>${escapeHtml(res.withdrawal.rc_code)}</code>`,
-          `Remaining Balance: <b>INR ${res.newBalance}</b>`,
-        ],
-        EMOJI_IDS.verifiedGreen,
-      ),
-      { parse_mode: 'HTML' },
+    const receiptHtml = tgQuoteLog(
+      'INSTANT PAYOUT DELIVERED',
+      [
+        `Receipt: <code>#${res.withdrawal.id}</code>`,
+        `Deducted: <b>INR ${res.withdrawal.gross_amount}</b>` +
+          (res.withdrawal.fee_amount > 0 ? ` (Fee INR ${res.withdrawal.fee_amount})` : ''),
+        `Play Store RC Value: <b>INR ${res.withdrawal.net_rc_value}</b>`,
+        `Code: <code>${escapeHtml(res.withdrawal.rc_code)}</code>`,
+        `Remaining Balance: <b>INR ${res.newBalance}</b>`,
+      ],
+      EMOJI_IDS.verifiedGreen,
     );
+    const receiptMarkup = {
+      inline_keyboard: [
+        [
+          inlineCbBtn('Withdraw History', 'usr_wd_history', 'primary', EMOJI_IDS.bell),
+          inlineCbBtn('Back', 'usr_withdraw_menu', 'primary', EMOJI_IDS.arrow),
+        ],
+      ],
+    };
+    await ctx.editMessageText(receiptHtml, { parse_mode: 'HTML', reply_markup: receiptMarkup }).catch(async () => {
+      await replyGuaranteed(ctx, tgId, 'withdraw_receipt', receiptHtml, receiptMarkup);
+    });
   });
 
   bot.callbackQuery('usr_wd_history', async (ctx) => {
+    const tgId = ctx.from.id;
     const { results } = await env.DB
       .prepare('SELECT id, gross_amount, net_rc_value, masked_code, status FROM withdrawals WHERE tg_id = ? ORDER BY id DESC LIMIT 8')
-      .bind(ctx.from.id)
+      .bind(tgId)
       .all<Pick<WithdrawalRow, 'id' | 'gross_amount' | 'net_rc_value' | 'masked_code' | 'status'>>();
     const lines = (results || []).map(
-      (w) => `#${w.id} · INR ${w.gross_amount} (RC INR ${w.net_rc_value}) · <code>${escapeHtml(w.masked_code)}</code>`,
+      (w) => `#${w.id} · INR ${w.gross_amount} (RC INR ${w.net_rc_value}) · <code>${escapeHtml(w.masked_code)}</code> · ${escapeHtml(w.status)}`,
     );
-    await ctx.answerCallbackQuery();
-    await ctx.reply(
-      tgQuoteLog('MY PAYOUT HISTORY', lines.length ? lines : ['No withdrawals yet.'], EMOJI_IDS.bell),
-      { parse_mode: 'HTML' },
-    );
+    const text = tgQuoteLog('WITHDRAW HISTORY', lines.length ? lines : ['No withdrawals yet.'], EMOJI_IDS.bell);
+    const markup = {
+      inline_keyboard: [
+        [
+          inlineCbBtn('Withdraw Now', 'usr_withdraw_now', 'success', EMOJI_IDS.playStorePrimary),
+          inlineCbBtn('Back', 'usr_withdraw_menu', 'primary', EMOJI_IDS.arrow),
+        ],
+      ],
+    };
+    await ctx.answerCallbackQuery().catch(() => undefined);
+    await ctx.editMessageText(text, { parse_mode: 'HTML', reply_markup: markup }).catch(async () => {
+      await replyGuaranteed(ctx, tgId, 'withdraw_history', text, markup);
+    });
   });
 
   bot.hears(/(?:Link )?Refer$/i, async (ctx) => {
