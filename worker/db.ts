@@ -1158,26 +1158,130 @@ async function getBotTelegramId(botToken: string): Promise<number | null> {
   return cachedBotId;
 }
 
+const adminAlertCache = new Map<string, number>();
+const ADMIN_ALERT_COOLDOWN_MS = 30 * 60 * 1000;
+
+/**
+ * Normalizes Telegram channel identifiers cleanly:
+ * - Preserves -100... IDs and @usernames
+ * - Converts bare positive 9-14 digit numeric channel IDs into -100<id>
+ * - Extracts @username from t.me/<name> links
+ */
+export function normalizeChannelId(raw: string): string {
+  const cleaned = String(raw || '').trim();
+  if (!cleaned) return '';
+  if (/^-100\d+$/.test(cleaned)) return cleaned;
+  if (/^\d{9,14}$/.test(cleaned)) return `-100${cleaned}`;
+  if (/^@[A-Za-z0-9_]{4,}$/.test(cleaned)) return cleaned;
+  const pub = cleaned.match(/^(?:https?:\/\/)?(?:t\.me|telegram\.me)\/([A-Za-z0-9_]{4,})(?:\/.*)?$/i);
+  if (pub && !pub[1].startsWith('+') && pub[1].toLowerCase() !== 'joinchat') {
+    return `@${pub[1]}`;
+  }
+  return cleaned;
+}
+
+export function channelIdsMatch(a: string, b: string): boolean {
+  const na = normalizeChannelId(a).toLowerCase();
+  const nb = normalizeChannelId(b).toLowerCase();
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const stripNeg100 = (v: string) => v.replace(/^-100/, '').replace(/^-/, '');
+  if (/^-?\d{6,}$/.test(na) && /^-?\d{6,}$/.test(nb)) {
+    return stripNeg100(na) === stripNeg100(nb);
+  }
+  return false;
+}
+
+/**
+ * Resolves a safe clickable Telegram URL for a force-channel inline button.
+ * Falls back to https://t.me/<username> when invite_link is missing or lacks scheme.
+ */
+export function resolveChannelButtonUrl(
+  ch: Pick<ForceChannelRow, 'chat_id' | 'invite_link'>,
+): string | null {
+  const rawLink = (ch.invite_link || '').trim();
+  if (rawLink) {
+    if (isSafeExternalUrl(rawLink)) return rawLink;
+    if (/^(?:t\.me|telegram\.me)\/.+/i.test(rawLink)) {
+      const prefixed = `https://${rawLink}`;
+      if (isSafeExternalUrl(prefixed)) return prefixed;
+    }
+  }
+  const cid = (ch.chat_id || '').trim();
+  if (/^@[A-Za-z0-9_]{4,}$/.test(cid)) {
+    const built = `https://t.me/${cid.slice(1)}`;
+    if (isSafeExternalUrl(built)) return built;
+  }
+  return null;
+}
+
+export async function sendAdminForceChannelAlert(
+  env: Env,
+  channel: Pick<ForceChannelRow, 'id' | 'chat_id' | 'title'>,
+  reason: string,
+  title = 'FORCE CHANNEL ALERT',
+): Promise<void> {
+  const key = `${channel.chat_id}:${title}`;
+  const now = Date.now();
+  const last = adminAlertCache.get(key) ?? 0;
+  if (now - last < ADMIN_ALERT_COOLDOWN_MS) return;
+  adminAlertCache.set(key, now);
+
+  const safeReason = redactSensitive(reason).slice(0, 220);
+  const msg = tgQuoteLog(
+    title,
+    [
+      `Channel: <b>${escapeHtml(channel.title)}</b>`,
+      `Chat ID: <code>${escapeHtml(channel.chat_id)}</code>`,
+      `Detail: ${escapeHtml(safeReason)}`,
+    ],
+    EMOJI_IDS.warningTriangle,
+  );
+
+  await sendLogChannelEvent(env, msg).catch(() => undefined);
+  if (env.BOT_TOKEN) {
+    await sendTelegramMessageSafe(env.BOT_TOKEN, PRIMARY_ADMIN_ID, msg).catch(() => undefined);
+  }
+}
+
 export async function checkBotAdminInChannel(
   env: Env,
   channel: ForceChannelRow,
-): Promise<{ isAdmin: boolean; error?: string }> {
+): Promise<{ isAdmin: boolean; transient?: boolean; error?: string }> {
   if (!env.BOT_TOKEN) return { isAdmin: Boolean(channel.bot_is_admin) };
   try {
     const botId = await getBotTelegramId(env.BOT_TOKEN);
-    if (!botId) return { isAdmin: false, error: 'getMe failed' };
+    if (!botId) return { isAdmin: Boolean(channel.bot_is_admin), transient: true, error: 'getMe failed' };
 
     const cmRes = await fetchWithTimeout(
       `https://api.telegram.org/bot${env.BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(channel.chat_id)}&user_id=${botId}`,
       undefined,
       2500,
     );
-    const cmData = (await cmRes.json()) as { ok: boolean; result?: { status: string }; description?: string };
+    const cmData = (await cmRes.json().catch(() => ({ ok: false, description: `http_${cmRes.status}` }))) as {
+      ok: boolean;
+      result?: { status: string; can_invite_users?: boolean };
+      description?: string;
+    };
+
+    // Never disable an active channel on transient 429/5xx errors
+    if (cmRes.status === 429 || cmRes.status >= 500) {
+      return {
+        isAdmin: Boolean(channel.bot_is_admin),
+        transient: true,
+        error: cmData.description || `HTTP ${cmRes.status}`,
+      };
+    }
+
     const status = cmData.result?.status;
     const isAdmin = Boolean(cmData.ok && (status === 'administrator' || status === 'creator'));
     const now = Date.now();
 
     if (!isAdmin) {
+      const reason = cmData.description || status || 'not_admin';
+      console.warn(
+        `[force_channel] Auto-disabled channel_id=${channel.id} chat_id=${channel.chat_id} http=${cmRes.status} error=${redactSensitive(reason)}`,
+      );
       await env.DB
         .prepare('UPDATE force_channels SET is_active = 0, bot_is_admin = 0, last_checked_at = ? WHERE id = ?')
         .bind(now, channel.id)
@@ -1185,21 +1289,15 @@ export async function checkBotAdminInChannel(
       await logAudit(env.DB, 'channel_auto_disabled', null, {
         chat_id: channel.chat_id,
         title: channel.title,
-        reason: cmData.description || status || 'not_admin',
+        reason: redactSensitive(reason),
       });
-      await sendLogChannelEvent(
+      await sendAdminForceChannelAlert(
         env,
-        tgQuoteLog(
-          'CHANNEL AUTO-REMOVED',
-          [
-            `Title: <b>${escapeHtml(channel.title)}</b>`,
-            `Chat ID: <code>${escapeHtml(channel.chat_id)}</code>`,
-            `Reason: Bot lost admin permission — deactivated from gate.`,
-          ],
-          EMOJI_IDS.warningTriangle,
-        ),
+        channel,
+        `Bot lost admin rights or channel is inaccessible (${reason}). Deactivated from gate.`,
+        'CHANNEL AUTO-DISABLED',
       );
-      return { isAdmin: false, error: cmData.description || 'Bot is not admin' };
+      return { isAdmin: false, error: reason };
     }
 
     await env.DB
@@ -1208,7 +1306,7 @@ export async function checkBotAdminInChannel(
       .run();
     return { isAdmin: true };
   } catch (err) {
-    return { isAdmin: false, error: err instanceof Error ? err.message : String(err) };
+    return { isAdmin: Boolean(channel.bot_is_admin), transient: true, error: redactSensitive(err) };
   }
 }
 
@@ -1232,6 +1330,7 @@ export async function getActiveChannels(db: D1Database, stage?: ForceChannelStag
  */
 export async function recordJoinRequest(db: D1Database, tgId: number, chatId: string): Promise<void> {
   const now = Date.now();
+  const normalized = normalizeChannelId(chatId);
   await db
     .prepare(
       `INSERT INTO channel_joins (tg_id, chat_id, joined_at, left_at, penalty_applied)
@@ -1240,7 +1339,7 @@ export async function recordJoinRequest(db: D1Database, tgId: number, chatId: st
          joined_at = CASE WHEN channel_joins.left_at IS NULL THEN channel_joins.joined_at ELSE excluded.joined_at END,
          left_at = CASE WHEN channel_joins.left_at IS NULL THEN NULL ELSE -1 END`,
     )
-    .bind(tgId, chatId.trim(), now)
+    .bind(tgId, normalized, now)
     .run();
 }
 
@@ -1271,12 +1370,14 @@ export async function resolveAndSaveForceChannel(
   // Optional legacy pipe format still supported cleanly
   if (input.includes('|')) {
     const parts = input.split('|').map((p) => p.trim());
-    chatRef = parts[0] || '';
+    chatRef = normalizeChannelId(parts[0] || '');
     if (parts[1]) titleOverride = parts[1];
     if (parts[2]) inviteLink = parts[2];
     if (parts[3] === 'app_open' || parts[3] === 'bot_start') stage = parts[3];
   } else if (/^-100\d+$/.test(input) || /^-\d{6,}$/.test(input)) {
     chatRef = input;
+  } else if (/^\d{9,14}$/.test(input)) {
+    chatRef = `-100${input}`;
   } else if (/^@[A-Za-z0-9_]{4,}$/.test(input)) {
     chatRef = input;
     if (!inviteLink) inviteLink = `https://t.me/${input.slice(1)}`;
@@ -1359,9 +1460,18 @@ export async function resolveAndSaveForceChannel(
       if (expData.ok && expData.result) inviteLink = expData.result;
     }
   }
-  if (!inviteLink) {
-    return { ok: false, error: 'Could not generate an invite link. Grant "Invite Users" permission or send the t.me/+ link.' };
+  // Validate & normalize invite link before saving active channel
+  const safeInvite = resolveChannelButtonUrl({
+    chat_id: chatData.result.username ? `@${chatData.result.username}` : canonicalChatId,
+    invite_link: inviteLink,
+  });
+  if (!safeInvite) {
+    return {
+      ok: false,
+      error: 'Could not generate a valid invite link. Grant "Invite Users" permission to the bot or send the t.me/+ invite link first.',
+    };
   }
+  inviteLink = safeInvite;
 
   const now = Date.now();
   await env.DB
@@ -1396,7 +1506,7 @@ export async function getChannelsWithCounts(db: D1Database): Promise<ForceChanne
               COALESCE(SUM(CASE WHEN cj.left_at IS NULL AND cj.id IS NOT NULL THEN 1 ELSE 0 END), 0) AS join_count,
               COALESCE(SUM(CASE WHEN cj.left_at = -1 THEN 1 ELSE 0 END), 0) AS pending_request_count
        FROM force_channels fc
-       LEFT JOIN channel_joins cj ON cj.chat_id = fc.chat_id
+       LEFT JOIN channel_joins cj ON LOWER(cj.chat_id) = LOWER(fc.chat_id)
        GROUP BY fc.id
        ORDER BY fc.stage ASC, fc.id ASC`,
     )
@@ -1469,6 +1579,14 @@ export async function verifyUserForceChannels(
     outcome: 'joined' | 'missing' | 'disabled' | 'unreachable_skipped' | 'invalid_invite_skipped';
   }> = [];
 
+  // Fetch ALL stored join/join-request rows for this user in one fast D1 read for flexible ID matching
+  const userJoinsRes = await env.DB
+    .prepare('SELECT id, chat_id, left_at FROM channel_joins WHERE tg_id = ?')
+    .bind(tgId)
+    .all<{ id: number; chat_id: string; left_at: number | null }>()
+    .catch(() => ({ results: [] as Array<{ id: number; chat_id: string; left_at: number | null }> }));
+  const userJoins = userJoinsRes.results || [];
+
   // Check ALL active channels concurrently with short timeouts + stored join_request fallback
   const outcomes = await Promise.allSettled(
     channels.map(async (ch): Promise<{
@@ -1479,15 +1597,19 @@ export async function verifyUserForceChannels(
       joinRequestFound: boolean;
       inviteValid: boolean;
     }> => {
-      const inviteValid = isSafeExternalUrl(ch.invite_link);
-      let joinRequestFound = false;
+      const normalizedButtonUrl = resolveChannelButtonUrl(ch);
+      const inviteValid = Boolean(normalizedButtonUrl);
+      const matchingJoinRows = userJoins.filter((r) => channelIdsMatch(r.chat_id, ch.chat_id));
+      const joinRow = matchingJoinRows.find((r) => r.left_at === null) || matchingJoinRows[0] || null;
+      const joinRequestFound = matchingJoinRows.some((r) => r.left_at === -1);
+      const hadActiveJoin = matchingJoinRows.some((r) => r.left_at === null);
       let tgStatus = 'unchecked';
       let tgError: string | undefined;
 
-      // Always fetch stored channel_joins / chat_join_requests state alongside live Telegram check
-      const [cmResult, joinRowResult] = await Promise.allSettled([
+      // Always verify live Telegram membership while honoring D1 join_request records
+      const cmResult = await Promise.allSettled([
         fetchWithTimeout(
-          `https://api.telegram.org/bot${env.BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(ch.chat_id)}&user_id=${tgId}`,
+          `https://api.telegram.org/bot${env.BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(normalizeChannelId(ch.chat_id))}&user_id=${tgId}`,
           undefined,
           2500,
         ).then(async (res) => {
@@ -1498,14 +1620,7 @@ export async function verifyUserForceChannels(
           };
           return { httpStatus: res.status, json };
         }),
-        env.DB
-          .prepare('SELECT id, left_at FROM channel_joins WHERE tg_id = ? AND LOWER(chat_id) = LOWER(?)')
-          .bind(tgId, ch.chat_id)
-          .first<{ id: number; left_at: number | null }>(),
-      ]);
-
-      const joinRow = joinRowResult.status === 'fulfilled' ? joinRowResult.value : null;
-      joinRequestFound = Boolean(joinRow && joinRow.left_at === -1);
+      ]).then((arr) => arr[0]);
 
       if (cmResult.status === 'fulfilled') {
         const { httpStatus, json } = cmResult.value;
@@ -1536,31 +1651,46 @@ export async function verifyUserForceChannels(
           tgError = json.description || `HTTP ${httpStatus}`;
           const desc = tgError.toLowerCase();
 
-          // Dead/inaccessible/bot-lost-admin channel: do NOT trap normal users in an infinite loop
+          // Fail-open ONLY on confirmed dead/deleted/kicked/inaccessible channels + alert admin
           if (
-            /chat not found|bot was kicked|bot is not a member|not a member|need administrator|forbidden|inaccessible|member list is inaccessible|not enough rights|channel_private/.test(
+            /chat not found|channel_invalid|bot was kicked|bot is not a member|channel_private|forbidden|member list is inaccessible|need administrator|not enough rights/.test(
               desc,
             )
           ) {
+            console.warn(
+              `[force_channel] Dead/inaccessible channel_id=${ch.id} chat_id=${ch.chat_id} http=${httpStatus} user_id=${tgId} error=${redactSensitive(tgError)}`,
+            );
             runInBackground(checkBotAdminInChannel(env, ch), `audit_ch_admin:${ch.chat_id}`);
+            runInBackground(
+              sendAdminForceChannelAlert(
+                env,
+                ch,
+                `Channel check failed for user ${tgId}: HTTP ${httpStatus} (${tgError}). Marked fail-open to avoid trapping users.`,
+              ),
+              `alert_ch_dead:${ch.chat_id}`,
+            );
             return { kind: 'disabled', channel: ch, status: tgStatus, error: tgError, joinRequestFound, inviteValid };
           }
 
-          // Transient Telegram API error / rate limit: honor stored join request or verified join, else skip trap
+          // Transient Telegram API error / rate limit: honor D1 join_request / prior verified join, else keep actionable gate
           if (httpStatus === 429 || httpStatus >= 500 || /too many requests|internal server|bad gateway|gateway timeout/.test(desc)) {
-            if (joinRequestFound || (joinRow && joinRow.left_at === null)) {
+            if (joinRequestFound || hadActiveJoin) {
               return { kind: 'joined', channel: ch, status: tgStatus, error: tgError, joinRequestFound, inviteValid };
             }
-            return { kind: 'unreachable_skipped', channel: ch, status: tgStatus, error: tgError, joinRequestFound, inviteValid };
+            console.warn(
+              `[force_channel] Transient error channel_id=${ch.id} chat_id=${ch.chat_id} http=${httpStatus} user_id=${tgId} error=${redactSensitive(tgError)}`,
+            );
           }
         }
       } else {
         tgStatus = 'network_or_timeout';
-        tgError = cmResult.reason instanceof Error ? cmResult.reason.message : String(cmResult.reason);
-        if (joinRequestFound || (joinRow && joinRow.left_at === null)) {
+        tgError = redactSensitive(cmResult.reason);
+        if (joinRequestFound || hadActiveJoin) {
           return { kind: 'joined', channel: ch, status: tgStatus, error: tgError, joinRequestFound, inviteValid };
         }
-        return { kind: 'unreachable_skipped', channel: ch, status: tgStatus, error: tgError, joinRequestFound, inviteValid };
+        console.warn(
+          `[force_channel] Timeout/network channel_id=${ch.id} chat_id=${ch.chat_id} user_id=${tgId} error=${tgError}`,
+        );
       }
 
       // Stored pending chat_join_request (approval-required private channel) passes the gate
@@ -1568,20 +1698,21 @@ export async function verifyUserForceChannels(
         return { kind: 'joined', channel: ch, status: tgStatus, error: tgError, joinRequestFound: true, inviteValid };
       }
 
-      // Never trap users on a missing channel that has no valid clickable invite URL
+      // Missing channel with no valid URL: alert admin so it gets fixed; still include so user gets Verify Channels fallback cleanly
       if (!inviteValid) {
-        return {
-          kind: 'invalid_invite_skipped',
-          channel: ch,
-          status: tgStatus,
-          error: tgError || 'invalid_invite_link',
-          joinRequestFound,
-          inviteValid: false,
-        };
+        runInBackground(
+          sendAdminForceChannelAlert(
+            env,
+            ch,
+            `Channel has no valid public username or invite link. Fix it in Force Channels.`,
+            'CHANNEL LINK MISSING',
+          ),
+          `alert_ch_nolink:${ch.chat_id}`,
+        );
       }
 
-      if (joinRow && joinRow.left_at === null) {
-        runInBackground(handleChannelLeavePenalty(env, tgId, ch.chat_id), `leave_penalty:${tgId}:${ch.chat_id}`);
+      if (joinRow && joinRow.left_at === null && tgStatus !== 'network_or_timeout' && !tgStatus.startsWith('api_error_')) {
+        runInBackground(handleChannelLeavePenalty(env, tgId, joinRow.chat_id), `leave_penalty:${tgId}:${joinRow.chat_id}`);
       }
 
       return { kind: 'missing', channel: ch, status: tgStatus, error: tgError, joinRequestFound, inviteValid };
@@ -1619,7 +1750,7 @@ export async function verifyUserForceChannels(
     else if (skippedCount > 0) bypassReason = 'partial_unreachable_skipped';
   }
 
-  // Temporary diagnostic log ONLY inside force-channel gate handler
+  // Diagnostic log inside force-channel gate handler
   console.info(
     '[force_channel_diag]',
     JSON.stringify({

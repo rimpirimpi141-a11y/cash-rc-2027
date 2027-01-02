@@ -1,8 +1,9 @@
 import { Bot, type Context } from 'grammy';
 import type { InlineKeyboardButton, KeyboardButton } from 'grammy/types';
 import { runInBackground } from './bg';
-import { isSafeExternalUrl, redactSensitive } from './crypto';
+import { redactSensitive, isSafeExternalUrl } from './crypto';
 import {
+  channelIdsMatch,
   checkBotAdminInChannel,
   claimOneTimeVerifyBonus,
   clearChatState,
@@ -22,6 +23,7 @@ import {
   isUserDeviceVerified,
   logAudit,
   logNewUserJoined,
+  normalizeChannelId,
   performHardReset,
   processBroadcastQueueTick,
   processInstantStockWithdrawal,
@@ -30,6 +32,7 @@ import {
   resetAllDeviceVerifications,
   resetSingleUserDevice,
   resolveAndSaveForceChannel,
+  resolveChannelButtonUrl,
   runDeepSelfTest,
   sendLogChannelEvent,
   setChatState,
@@ -102,6 +105,44 @@ function stripMarkupStyles(markup: unknown): unknown {
   return clone;
 }
 
+/**
+ * Strips Bot API 9.4 styling and drops ONLY invalid URL buttons while preserving
+ * every valid URL button and every callback_data button (e.g. "Verify Channels").
+ */
+function sanitizeInlineMarkupForRetry(markup: unknown): unknown {
+  const stripped = stripMarkupStyles(markup);
+  if (!stripped || typeof stripped !== 'object') return undefined;
+  const clone = { ...(stripped as Record<string, unknown>) };
+  if (Array.isArray(clone.inline_keyboard)) {
+    const nextRows = clone.inline_keyboard
+      .map((row) => {
+        if (!Array.isArray(row)) return [];
+        return row.filter((rawBtn) => {
+          if (!rawBtn || typeof rawBtn !== 'object') return false;
+          const btn = rawBtn as Record<string, unknown>;
+          if (typeof btn.url === 'string') {
+            return isSafeExternalUrl(btn.url);
+          }
+          if (btn.web_app && typeof btn.web_app === 'object') {
+            const webAppUrl = (btn.web_app as Record<string, unknown>).url;
+            return typeof webAppUrl === 'string' && isSafeExternalUrl(webAppUrl);
+          }
+          return true;
+        });
+      })
+      .filter((row) => row.length > 0);
+    if (nextRows.length === 0) return undefined;
+    clone.inline_keyboard = nextRows;
+  }
+  return clone;
+}
+
+function hasInlineButtons(markup: unknown): boolean {
+  if (!markup || typeof markup !== 'object') return false;
+  const ik = (markup as Record<string, unknown>).inline_keyboard;
+  return Array.isArray(ik) && ik.some((row) => Array.isArray(row) && row.length > 0);
+}
+
 // Bot-first Main Menu: 6 user buttons + 7th "Admin Panel" button ONLY for admins (8838351233 + DB admins).
 export function mainReplyMarkup(isAdmin: boolean) {
   const keyboard: StyledKeyboardButton[][] = [
@@ -124,27 +165,57 @@ export function mainReplyMarkup(isAdmin: boolean) {
   return { keyboard, resize_keyboard: true, is_persistent: true };
 }
 
-// Compact side-by-side Force Channel buttons (2 per row) + single Verify Channels row
+// Compact side-by-side Force Channel buttons (2 per row) + guaranteed Verify Channels row
 function forceJoinInlineMarkup(channels: ForceChannelRow[]) {
   const rows: StyledInlineButton[][] = [];
-  const valid = channels.filter((ch) => isSafeExternalUrl(ch.invite_link));
+  const valid: Array<{ ch: ForceChannelRow; url: string }> = [];
+
+  for (const ch of channels) {
+    const url = resolveChannelButtonUrl(ch);
+    if (url) valid.push({ ch, url });
+  }
 
   for (let i = 0; i < valid.length; i += 2) {
     const row: StyledInlineButton[] = [];
     const first = valid[i];
-    const firstLabel = first.title.length > 18 ? `${first.title.slice(0, 16)}..` : first.title;
-    row.push(inlineUrlBtn(firstLabel, first.invite_link, 'primary', EMOJI_IDS.telegram));
+    const firstTitle = (first.ch.title || 'Channel').trim();
+    const firstLabel = firstTitle.length > 18 ? `${firstTitle.slice(0, 16)}..` : firstTitle;
+    row.push(inlineUrlBtn(firstLabel, first.url, 'primary', EMOJI_IDS.telegram));
 
     if (i + 1 < valid.length) {
       const second = valid[i + 1];
-      const secondLabel = second.title.length > 18 ? `${second.title.slice(0, 16)}..` : second.title;
-      row.push(inlineUrlBtn(secondLabel, second.invite_link, 'primary', EMOJI_IDS.telegram));
+      const secondTitle = (second.ch.title || 'Channel').trim();
+      const secondLabel = secondTitle.length > 18 ? `${secondTitle.slice(0, 16)}..` : secondTitle;
+      row.push(inlineUrlBtn(secondLabel, second.url, 'primary', EMOJI_IDS.telegram));
     }
     rows.push(row);
   }
 
   rows.push([inlineCbBtn('Verify Channels', 'verify_bot_start', 'success', EMOJI_IDS.verifiedGreen)]);
   return { inline_keyboard: rows };
+}
+
+function formatForceJoinLines(channels: ForceChannelRow[], intro?: string): string[] {
+  const lines: string[] = intro ? [intro] : [];
+  const unlinked = channels.filter((ch) => !resolveChannelButtonUrl(ch));
+  if (intro && unlinked.length > 0) {
+    lines.push('');
+    lines.push('<b>Channels missing direct link (ask admin to update invite link):</b>');
+  }
+  const source = intro ? unlinked : channels;
+  for (let idx = 0; idx < source.length; idx++) {
+    const ch = source[idx];
+    const hasUrl = Boolean(resolveChannelButtonUrl(ch));
+    const normId = normalizeChannelId(ch.chat_id);
+    if (hasUrl) {
+      lines.push(`${idx + 1}. <b>${escapeHtml(ch.title)}</b>`);
+    } else {
+      lines.push(
+        `${idx + 1}. <b>${escapeHtml(ch.title)}</b> (<code>${escapeHtml(normId)}</code> — link unavailable)`,
+      );
+    }
+  }
+  return lines;
 }
 
 function temporaryVerifyDeviceMarkup(env: Env) {
@@ -301,23 +372,47 @@ export function createBot(env: Env): Bot {
     return next();
   });
 
-  // Resilient API transformer: falls back cleanly if Telegram rejects HTML entities or Bot API 9.4 button styles
+  // Resilient API transformer: logs exact 400/403 errors with chat_id and preserves buttons on fallback
   bot.api.config.use(async (prev, method, payload, signal) => {
     let currentPayload = payload as Record<string, unknown>;
+    const chatIdForLog = currentPayload.chat_id !== undefined ? String(currentPayload.chat_id) : 'n/a';
     let res = await prev(method, currentPayload as typeof payload, signal);
+
+    if (!res.ok && (res.error_code === 400 || res.error_code === 403) && typeof res.description === 'string') {
+      const desc = res.description;
+      if (!/message is not modified/i.test(desc)) {
+        console.warn(
+          `[bot] telegram_api_error method=${method} status=${res.error_code} chat_id=${chatIdForLog} error=${redactSensitive(desc)}`,
+        );
+      }
+    }
 
     if (!res.ok && res.error_code === 400 && typeof res.description === 'string') {
       let modified = false;
-      if (isTelegramButtonStyleError(res.description) && currentPayload.reply_markup) {
-        console.warn(`[bot] ${method} button style fallback (${res.description})`);
-        currentPayload = { ...currentPayload, reply_markup: stripMarkupStyles(currentPayload.reply_markup) };
+      const descLower = res.description.toLowerCase();
+      const isMarkupOrUrlErr =
+        isTelegramButtonStyleError(res.description) ||
+        descLower.includes('button') ||
+        descLower.includes('reply_markup') ||
+        descLower.includes('inline_keyboard') ||
+        descLower.includes('wrong http') ||
+        descLower.includes('url host');
+
+      if (isMarkupOrUrlErr && currentPayload.reply_markup) {
+        const sanitized = isTelegramButtonStyleError(res.description)
+          ? stripMarkupStyles(currentPayload.reply_markup)
+          : sanitizeInlineMarkupForRetry(currentPayload.reply_markup);
+        console.warn(`[bot] ${method} markup fallback chat_id=${chatIdForLog} error=${redactSensitive(res.description)}`);
+        currentPayload = { ...currentPayload };
+        if (sanitized) currentPayload.reply_markup = sanitized;
+        else delete currentPayload.reply_markup;
         modified = true;
       }
       if (
         (method === 'sendMessage' || method === 'editMessageText') &&
         isTelegramEntityError(res.description)
       ) {
-        console.warn(`[bot] ${method} entity fallback (${res.description})`);
+        console.warn(`[bot] ${method} entity fallback chat_id=${chatIdForLog} error=${redactSensitive(res.description)}`);
         currentPayload = { ...currentPayload };
         delete currentPayload.parse_mode;
         if (typeof currentPayload.text === 'string') {
@@ -328,12 +423,18 @@ export function createBot(env: Env): Bot {
       if (modified) {
         res = await prev(method, currentPayload as typeof payload, signal);
       }
-      // Final safety retry for any remaining 400 rejection on sendMessage/editMessageText
+      // Final safety retry: never strip reply_markup if valid/callback buttons remain
       if (!res.ok && res.error_code === 400 && (method === 'sendMessage' || method === 'editMessageText')) {
-        console.warn(`[bot] ${method} plain-text final fallback (${res.description})`);
+        console.warn(
+          `[bot] ${method} plain-text final fallback chat_id=${chatIdForLog} error=${redactSensitive(res.description)}`,
+        );
         const safest = { ...currentPayload };
         delete safest.parse_mode;
-        if (safest.reply_markup) safest.reply_markup = stripMarkupStyles(safest.reply_markup);
+        if (safest.reply_markup) {
+          const safeMarkup = sanitizeInlineMarkupForRetry(safest.reply_markup);
+          if (safeMarkup) safest.reply_markup = safeMarkup;
+          else delete safest.reply_markup;
+        }
         if (typeof safest.text === 'string') safest.text = stripTelegramHtml(safest.text);
         res = await prev(method, safest as typeof payload, signal);
       }
@@ -341,21 +442,23 @@ export function createBot(env: Env): Bot {
     return res;
   });
 
-  // Multi-tier guaranteed reply helper: never silently drops a user's reply on style/entity/markup errors
+  // Multi-tier guaranteed reply helper: never strips reply_markup when valid/callback buttons exist
   async function replyGuaranteed(
     ctx: Context,
     tgId: number,
     step: string,
     html: string,
     replyMarkup?: unknown,
+    channelIds?: string[],
   ): Promise<{ message_id?: number } | undefined> {
+    const chMeta = channelIds && channelIds.length ? ` channel_ids=${channelIds.join(',')}` : '';
     try {
       return await ctx.reply(html, {
         parse_mode: 'HTML',
         ...(replyMarkup ? { reply_markup: replyMarkup as NonNullable<Parameters<typeof ctx.reply>[1]>['reply_markup'] } : {}),
       });
     } catch (err1) {
-      console.warn(`[bot] replyGuaranteed tier-1 failed user_id=${tgId} step=${step} error=${redactSensitive(err1)}`);
+      console.warn(`[bot] replyGuaranteed tier-1 failed chat_id=${tgId} step=${step}${chMeta} error=${redactSensitive(err1)}`);
       const plain = stripTelegramHtml(html) || `${APP_NAME} — Please tap /start to continue.`;
       const cleanMarkup = replyMarkup ? stripMarkupStyles(replyMarkup) : undefined;
       try {
@@ -363,11 +466,25 @@ export function createBot(env: Env): Bot {
           ...(cleanMarkup ? { reply_markup: cleanMarkup as NonNullable<Parameters<typeof ctx.reply>[1]>['reply_markup'] } : {}),
         });
       } catch (err2) {
-        console.warn(`[bot] replyGuaranteed tier-2 failed user_id=${tgId} step=${step} error=${redactSensitive(err2)}`);
+        console.warn(`[bot] replyGuaranteed tier-2 failed chat_id=${tgId} step=${step}${chMeta} error=${redactSensitive(err2)}`);
+        if (hasInlineButtons(replyMarkup)) {
+          const sanitized = sanitizeInlineMarkupForRetry(replyMarkup);
+          if (sanitized) {
+            try {
+              return await ctx.reply(plain, {
+                reply_markup: sanitized as NonNullable<Parameters<typeof ctx.reply>[1]>['reply_markup'],
+              });
+            } catch (err3) {
+              console.warn(
+                `[bot] replyGuaranteed tier-3 sanitized-buttons failed chat_id=${tgId} step=${step}${chMeta} error=${redactSensitive(err3)}`,
+              );
+            }
+          }
+        }
         try {
           return await ctx.reply(plain);
-        } catch (err3) {
-          console.error(`[bot] replyGuaranteed FAILED user_id=${tgId} step=${step} error=${redactSensitive(err3)}`);
+        } catch (err4) {
+          console.error(`[bot] replyGuaranteed FAILED chat_id=${tgId} step=${step}${chMeta} error=${redactSensitive(err4)}`);
           return undefined;
         }
       }
@@ -383,7 +500,7 @@ export function createBot(env: Env): Bot {
 
     const active = await getActiveChannels(env.DB);
     const match = active.find(
-      (c) => c.chat_id === chatId || (username && c.chat_id.toLowerCase() === username),
+      (c) => channelIdsMatch(c.chat_id, chatId) || (username && channelIdsMatch(c.chat_id, username)),
     );
     if (!match) return;
 
@@ -405,13 +522,14 @@ export function createBot(env: Env): Bot {
   bot.on('my_chat_member', async (ctx) => {
     const upd = ctx.myChatMember;
     const chatId = String(upd.chat.id);
+    const username = upd.chat.username ? `@${upd.chat.username.toLowerCase()}` : '';
     const nextStatus = upd.new_chat_member.status;
     if (nextStatus === 'administrator' || nextStatus === 'creator') return;
 
-    const ch = await env.DB
-      .prepare('SELECT * FROM force_channels WHERE chat_id = ? AND is_active = 1')
-      .bind(chatId)
-      .first<ForceChannelRow>();
+    const active = await getActiveChannels(env.DB);
+    const ch = active.find(
+      (c) => channelIdsMatch(c.chat_id, chatId) || (username && channelIdsMatch(c.chat_id, username)),
+    );
     if (!ch) return;
 
     await env.DB
@@ -430,7 +548,7 @@ export function createBot(env: Env): Bot {
           'CHANNEL AUTO-REMOVED',
           [
             `Title: <b>${escapeHtml(ch.title)}</b>`,
-            `Chat ID: <code>${escapeHtml(ch.chat_id)}</code>`,
+            `Chat ID: <code>${escapeHtml(normalizeChannelId(ch.chat_id))}</code>`,
             `Reason: Bot status changed to <b>${escapeHtml(nextStatus)}</b>.`,
           ],
           EMOJI_IDS.warningTriangle,
@@ -451,7 +569,7 @@ export function createBot(env: Env): Bot {
 
     const active = await getActiveChannels(env.DB);
     const match = active.find(
-      (c) => c.chat_id === chatId || (username && c.chat_id.toLowerCase() === username),
+      (c) => channelIdsMatch(c.chat_id, chatId) || (username && channelIdsMatch(c.chat_id, username)),
     );
     if (!match) return;
 
@@ -530,18 +648,18 @@ export function createBot(env: Env): Bot {
     if (isAdmin) return true;
 
     const gate = await verifyUserForceChannels(env, tgId, 'bot_start');
-    const actionableMissing = gate.missing.filter((c) => isSafeExternalUrl(c.invite_link));
-    if (!gate.passed && actionableMissing.length > 0) {
+    if (!gate.passed && gate.missing.length > 0) {
       await replyGuaranteed(
         ctx,
         tgId,
         'rejoin_channels',
         tgQuoteLog(
           'RE-JOIN REQUIRED CHANNELS',
-          actionableMissing.map((c, idx) => `${idx + 1}. <b>${escapeHtml(c.title)}</b>`),
+          formatForceJoinLines(gate.missing),
           EMOJI_IDS.warningTriangle,
         ),
-        forceJoinInlineMarkup(actionableMissing),
+        forceJoinInlineMarkup(gate.missing),
+        gate.missing.map((c) => normalizeChannelId(c.chat_id)),
       );
       return false;
     }
@@ -706,8 +824,7 @@ export function createBot(env: Env): Bot {
             })();
 
       // Stage 1: Force Channels (compact 2-per-row buttons — admins bypass so panel access is never locked out)
-      const actionableMissing = gate.missing.filter((ch) => isSafeExternalUrl(ch.invite_link));
-      if (!isAdmin && !gate.passed && actionableMissing.length > 0) {
+      if (!isAdmin && !gate.passed && gate.missing.length > 0) {
         currentStep = 'reply_force_channels';
         await replyGuaranteed(
           ctx,
@@ -716,10 +833,14 @@ export function createBot(env: Env): Bot {
           `${tgBanner()} <b>${APP_NAME}</b>\n\n` +
             tgQuoteLog(
               'COMPLETE MEMBERSHIP',
-              ['Join all required channels below (join requests count too), then tap <b>Verify Channels</b>.'],
+              formatForceJoinLines(
+                gate.missing,
+                'Join all required channels below (join requests count too), then tap <b>Verify Channels</b>.',
+              ),
               EMOJI_IDS.warningTriangle,
             ),
-          forceJoinInlineMarkup(actionableMissing),
+          forceJoinInlineMarkup(gate.missing),
+          gate.missing.map((c) => normalizeChannelId(c.chat_id)),
         );
         return;
       }
@@ -788,16 +909,21 @@ export function createBot(env: Env): Bot {
     const tgId = ctx.from.id;
     try {
       const gate = await verifyUserForceChannels(env, tgId, 'bot_start');
-      const actionableMissing = gate.missing.filter((ch) => isSafeExternalUrl(ch.invite_link));
-      if (!gate.passed && actionableMissing.length > 0) {
+      if (!gate.passed && gate.missing.length > 0) {
+        const missingIds = gate.missing.map((c) => normalizeChannelId(c.chat_id)).join(',');
         await ctx.answerCallbackQuery({
-          text: `Join ${actionableMissing.length} remaining channel(s) first.`,
+          text: `Join ${gate.missing.length} remaining channel(s) first.`,
           show_alert: true,
         }).catch(() => undefined);
         // Ensure the message keeps actionable side-by-side buttons + Verify Channels
         await ctx.editMessageReplyMarkup({
-          reply_markup: forceJoinInlineMarkup(actionableMissing) as NonNullable<Parameters<typeof ctx.editMessageReplyMarkup>[0]>['reply_markup'],
-        }).catch(() => undefined);
+          reply_markup: forceJoinInlineMarkup(gate.missing) as NonNullable<Parameters<typeof ctx.editMessageReplyMarkup>[0]>['reply_markup'],
+        }).catch((editErr) => {
+          const msg = redactSensitive(editErr);
+          if (!/message is not modified/i.test(msg)) {
+            console.warn(`[verify_bot_start] editMessageReplyMarkup failed chat_id=${tgId} channel_ids=${missingIds} error=${msg}`);
+          }
+        });
         return;
       }
 
@@ -837,7 +963,7 @@ export function createBot(env: Env): Bot {
           displayUser = (await getUser(env.DB, tgId)) || user;
         }
       } catch (err) {
-        console.error(`[verify_bot_start] user_id=${tgId} step=credit error=${err instanceof Error ? err.message : String(err)}`);
+        console.error(`[verify_bot_start] user_id=${tgId} step=credit error=${redactSensitive(err)}`);
       }
 
       await replyGuaranteed(
@@ -846,15 +972,14 @@ export function createBot(env: Env): Bot {
         'verify_bot_start_menu',
         `${tgBanner()} <b>Membership Verified</b>\n` +
           `<blockquote>` +
-          (signupCredited ? `Signup Bonus: <b>INR ${settings.signup_bonus}</b>\n` : '') +
+          (signupCredited ? `One-Time Bonus: <b>INR ${settings.signup_bonus}</b>\n` : '') +
           `Vault Balance: <b>INR ${displayUser?.balance ?? 0}</b>\n` +
           `Live Funds Pool: <b>INR ${settings.total_funds}</b>` +
           `</blockquote>`,
         mainReplyMarkup(isAdmin),
       );
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.error(`[verify_bot_start] user_id=${tgId} error=${message}`);
+      console.error(`[verify_bot_start] user_id=${tgId} error=${redactSensitive(err)}`);
       await ctx.answerCallbackQuery({ text: 'Please try again', show_alert: false }).catch(() => undefined);
       await replyGuaranteed(ctx, tgId, 'verify_bot_start_fallback', `Membership checked. Tap /start to continue in ${BOT_HANDLE}.`);
     }
@@ -1410,11 +1535,14 @@ export function createBot(env: Env): Bot {
   bot.callbackQuery('adm_channels', async (ctx) => {
     if (!(await isAdminUser(env, ctx.from.id))) return ctx.answerCallbackQuery({ text: 'Denied', show_alert: true });
     const channels = await getChannelsWithCounts(env.DB);
-    const lines = channels.map(
-      (c) =>
-        `${c.is_active && c.bot_is_admin ? '[ACTIVE]' : '[DISABLED]'} [${c.stage}] <b>${escapeHtml(c.title)}</b> — <b>${c.join_count ?? 0}</b> joined` +
-        ((c.pending_request_count ?? 0) > 0 ? ` · <b>${c.pending_request_count}</b> pending req` : ''),
-    );
+    const lines = channels.map((c) => {
+      const statusTag = !c.is_active ? '[DISABLED]' : !c.bot_is_admin ? '[NOT ADMIN]' : '[ACTIVE]';
+      const linkWarn = resolveChannelButtonUrl(c) ? '' : ' [NO LINK]';
+      return (
+        `${statusTag}${linkWarn} [${c.stage}] <b>${escapeHtml(c.title)}</b> (<code>${escapeHtml(normalizeChannelId(c.chat_id))}</code>) — <b>${c.join_count ?? 0}</b> joined` +
+        ((c.pending_request_count ?? 0) > 0 ? ` · <b>${c.pending_request_count}</b> pending req` : '')
+      );
+    });
     const kb: StyledInlineButton[][] = [
       [
         inlineCbBtn('Add Channel', 'adm_ch_add', 'success', EMOJI_IDS.telegram),
@@ -1829,15 +1957,17 @@ export function createBot(env: Env): Bot {
         return;
       }
 
+      const resolvedUrl = resolveChannelButtonUrl(res.channel);
       await ctx.reply(
         tgQuoteLog(
           'FORCE CHANNEL ADDED',
           [
             `Title: <b>${escapeHtml(res.channel.title)}</b>`,
-            `Chat ID: <code>${escapeHtml(res.channel.chat_id)}</code>`,
+            `Chat ID: <code>${escapeHtml(normalizeChannelId(res.channel.chat_id))}</code>`,
             `Stage: <b>${res.channel.stage}</b>`,
+            ...(resolvedUrl ? [`Link: <code>${escapeHtml(resolvedUrl)}</code>`] : ['Warning: <b>No valid invite link — users may not see a Join button until updated.</b>']),
           ],
-          EMOJI_IDS.verifiedGreen,
+          resolvedUrl ? EMOJI_IDS.verifiedGreen : EMOJI_IDS.warningTriangle,
         ),
         { parse_mode: 'HTML', reply_markup: backInlineMarkup('adm_channels') },
       );
